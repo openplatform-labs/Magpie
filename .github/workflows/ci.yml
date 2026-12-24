@@ -8,7 +8,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:19rc2
+        image: postgres:19
         env:
           POSTGRES_USER: magpie
           POSTGRES_PASSWORD: ci-test-password
@@ -85,4 +85,4 @@ jobs:
       - run: sh backend/tests/db_failure.sh
       - run: sh backend/tests/tls_smoke.sh
       - run: sh backend/tests/backup_restore.sh
-      - run: sh backend/tests/postgres_upgrade.sh postgres:18 postgres:19rc2
+      - run: sh backend/tests/postgres_upgrade.sh postgres:18 postgres:19

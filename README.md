@@ -30,7 +30,7 @@ Cerebras, Novita, Synthetic과 SambaNova는 각 공급자의 모델 목록 API�
 
 ## 로컬 실행
 
-2026-11-14 기준 PostgreSQL 19는 RC 2이므로 `postgres:19rc2`를 사용합니다. 정식 출시 후 이미지와 호환성을 재검증합니다.
+PostgreSQL 19 정식 이미지 `postgres:19`를 사용합니다. `postgres:19rc2`로 만든 기존 볼륨이 있다면 [운영 문서](docs/operations.md)의 전환 안내에 따라 먼저 백업하세요.
 
 1. `.env.example`을 `.env`로 복사하고 DB 비밀번호와 `DATABASE_URL`을 일치시킵니다. URL의 특수문자는 인코딩합니다.
 2. `MAGPIE_ADMIN_TOKEN`을 충분히 긴 임의 값(32~512자), `MAGPIE_ENCRYPTION_KEY`를 Fernet 키로 설정합니다. 공개 예제 토큰을 그대로 쓰면 최초 관리자 인증과 준비 상태가 거부됩니다. 예: `python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'` (cryptography 설치 필요). 두 값은 비밀로 관리합니다.
