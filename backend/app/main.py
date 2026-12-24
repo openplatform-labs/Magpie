@@ -332,13 +332,16 @@ class PriceIn(StrictModel):
     basis: Literal["tokens", "question"]
     input_per_million: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=8)
     output_per_million: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=8)
+    cached_input_per_million: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=8)
+    cache_write_per_million: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=8)
     per_question: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=8)
 
     @model_validator(mode="after")
     def validate_rates(self):
         if self.basis == "tokens" and (self.input_per_million is None or self.output_per_million is None or self.per_question is not None):
             raise ValueError("token pricing requires both token rates")
-        if self.basis == "question" and (self.per_question is None or self.input_per_million is not None or self.output_per_million is not None):
+        if self.basis == "question" and (self.per_question is None or any(rate is not None for rate in (
+                self.input_per_million, self.output_per_million, self.cached_input_per_million, self.cache_write_per_million))):
             raise ValueError("question pricing requires only a per-question rate")
         return self
 
@@ -1322,6 +1325,8 @@ def create_price(body: PriceIn, db: DB, actor: Admin):
         raise HTTPException(422, 'The model does not support this operation')
     if body.basis == 'question' and operation != 'decision':
         raise HTTPException(422, 'Per-question pricing requires a decision operation')
+    if operation == 'embedding' and (body.cached_input_per_million is not None or body.cache_write_per_million is not None):
+        raise HTTPException(422, 'Cache rates do not apply to embeddings')
     price = ModelPrice(**body.model_dump(exclude={'operation'}), operation=operation, pricing_version=model.pricing_version, effective_from=db.scalar(select(func.now())))
     db.add(price)
     flush(db)
@@ -1339,7 +1344,9 @@ def list_prices(db: DB, _: Admin, model_id: int | None = None):
     rows = db.scalars(query.order_by(ModelPrice.effective_from.desc(), ModelPrice.id.desc()).limit(500)).all()
     return [{"id": p.id, "model_id": p.model_id, "operation": p.operation, "effective_from": p.effective_from,
              "currency": p.currency, "basis": p.basis, "pricing_version": p.pricing_version, "input_per_million": str(p.input_per_million) if p.input_per_million is not None else None,
-             "output_per_million": str(p.output_per_million) if p.output_per_million is not None else None, "per_question": str(p.per_question) if p.per_question is not None else None} for p in rows]
+             "output_per_million": str(p.output_per_million) if p.output_per_million is not None else None, "per_question": str(p.per_question) if p.per_question is not None else None,
+             "cached_input_per_million": str(p.cached_input_per_million) if p.cached_input_per_million is not None else None,
+             "cache_write_per_million": str(p.cache_write_per_million) if p.cache_write_per_million is not None else None} for p in rows]
 
 
 def usage_query_filters(query, start: datetime | None, end: datetime | None,
@@ -1398,13 +1405,15 @@ def usage_summary(db: DB, _: Admin, start: datetime | None = None, end: datetime
     query = select(UsageRecord.operation, UsageRecord.status, UsageRecord.model_id, UsageRecord.client_key_id, UsageRecord.currency, func.count(),
         func.sum(UsageRecord.input_tokens), func.sum(UsageRecord.output_tokens),
         func.count(UsageRecord.input_tokens), func.count(UsageRecord.output_tokens),
-        func.sum(UsageRecord.question_count), func.sum(UsageRecord.estimated_cost), func.count(UsageRecord.estimated_cost))
+        func.sum(UsageRecord.question_count), func.sum(UsageRecord.estimated_cost), func.count(UsageRecord.estimated_cost),
+        func.sum(UsageRecord.cached_input_tokens), func.sum(UsageRecord.cache_write_tokens))
     query = usage_query_filters(query, start, end, model_id, key_id, operation, status)
     rows = db.execute(query.group_by(UsageRecord.operation, UsageRecord.status, UsageRecord.model_id, UsageRecord.client_key_id, UsageRecord.currency)).all()
     return [{"operation": op, "status": row_status, "model_id": row_model_id, "client_key_id": client_key_id, "requests": count, "input_tokens": inp,
              "output_tokens": out, "input_token_records": inp_count, "output_token_records": out_count,
-             "question_count": questions, "currency": currency, "estimated_cost": str(cost) if cost is not None else None, "cost_records": cost_count}
-            for op, row_status, row_model_id, client_key_id, currency, count, inp, out, inp_count, out_count, questions, cost, cost_count in rows]
+             "question_count": questions, "currency": currency, "estimated_cost": str(cost) if cost is not None else None, "cost_records": cost_count,
+             "cached_input_tokens": cached, "cache_write_tokens": written}
+            for op, row_status, row_model_id, client_key_id, currency, count, inp, out, inp_count, out_count, questions, cost, cost_count, cached, written in rows]
 
 
 @app.get("/admin/usage/requests")
@@ -1427,6 +1436,7 @@ def usage_requests(db: DB, _: Admin, limit: int = Query(default=100, ge=1, le=50
              "provider_id_snapshot": r.provider_id_snapshot, "provider_type_snapshot": r.provider_type_snapshot,
              "provider_name_snapshot": r.provider_name_snapshot, "upstream_model_snapshot": r.upstream_model_snapshot,
              "duration_ms": r.duration_ms, "input_tokens": r.input_tokens, "output_tokens": r.output_tokens,
+             "cached_input_tokens": r.cached_input_tokens, "cache_write_tokens": r.cache_write_tokens,
              "total_tokens": r.total_tokens, "question_count": r.question_count, "price_id": r.price_id, "estimated_cost": str(r.estimated_cost) if r.estimated_cost is not None else None, "currency": r.currency,
              "resolved_at": r.resolved_at, "resolution_actor": r.resolution_actor, "resolution_note": r.resolution_note} for r in rows]
 

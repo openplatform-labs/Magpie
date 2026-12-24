@@ -788,7 +788,7 @@ def test_jev_decisions_usage_and_atomic_audit(context, monkeypatch):
     assert calls[0]['model'] == 'typesafe/jev-latest' and calls[0]['api_key'] == 'jev-secret'
     assert calls[0]['questions'] == payload['questions']
     usage = client.get('/admin/usage', headers=admin()).json()
-    assert usage == [{'operation': 'decision', 'status': 'success', 'model_id': model['id'], 'client_key_id': key['id'], 'requests': 1, 'input_tokens': 13, 'output_tokens': None, 'input_token_records': 1, 'output_token_records': 0, 'question_count': 1, 'currency': None, 'estimated_cost': None, 'cost_records': 0}]
+    assert usage == [{'operation': 'decision', 'status': 'success', 'model_id': model['id'], 'client_key_id': key['id'], 'requests': 1, 'input_tokens': 13, 'output_tokens': None, 'input_token_records': 1, 'output_token_records': 0, 'question_count': 1, 'currency': None, 'estimated_cost': None, 'cost_records': 0, 'cached_input_tokens': None, 'cache_write_tokens': None}]
     records = client.get('/admin/usage/requests', headers=admin()).json()
     assert records[0]['request_id'] == response.headers['x-request-id']
     audit = client.get('/admin/audit', headers=admin()).json()
@@ -1368,6 +1368,82 @@ def test_login_limit_uses_the_client_address_from_a_trusted_proxy_only(context, 
     assert [attempt(direct, 100 + index, f'192.0.2.{index}') for index in range(51)] == [401] * 50 + [429]
 
 
+@pytest.mark.parametrize(('raw', 'rates', 'expected', 'cost'), [
+    # Without a cache rate, cached input is an upper bound at the input rate.
+    ({'prompt_tokens':100,'completion_tokens':10,'total_tokens':110,'prompt_tokens_details':{'cached_tokens':60}}, {}, (100, 60, None, 10), '0.00012'),
+    ({'prompt_tokens':100,'completion_tokens':10,'total_tokens':110,'prompt_tokens_details':{'cached_tokens':60}},
+     {'cached_input_per_million':'0.1'}, (100, 60, None, 10), '0.000066'),
+    ({'prompt_tokens':100,'completion_tokens':10,'total_tokens':110,'prompt_tokens_details':{'cached_tokens':0}}, {}, (100, 0, None, 10), '0.00012'),
+    # Cache writes can cost more than input, so they need a registered rate.
+    ({'prompt_tokens':100,'completion_tokens':10,'prompt_tokens_details':{'cached_tokens':60,'cache_write_tokens':30}},
+     {'cached_input_per_million':'0.1'}, (100, 60, 30, 10), None),
+    ({'prompt_tokens':100,'completion_tokens':10,'prompt_tokens_details':{'cached_tokens':60,'cache_write_tokens':30}},
+     {'cached_input_per_million':'0.1','cache_write_per_million':'1.25'}, (100, 60, 30, 10), '0.0000735'),
+    # Inconsistent cache counts make the record unknown instead of guessing.
+    ({'prompt_tokens':100,'completion_tokens':10,'prompt_tokens_details':{'cached_tokens':101}}, {}, (None, None, None, None), None),
+    ({'prompt_tokens':100,'completion_tokens':10,'prompt_tokens_details':{'cached_tokens':True}}, {}, (None, None, None, None), None),
+])
+def test_cached_input_is_recorded_and_priced(context, monkeypatch, raw, rates, expected, cost):
+    from decimal import Decimal
+    client, _ = context
+    _, model_id, key = configure(client, ['generation'])
+    price = {'model_id':model_id, 'currency':'USD', 'basis':'tokens', 'input_per_million':'1', 'output_per_million':'2', **rates}
+    assert client.post('/admin/prices', headers=admin(), json=price).status_code == 201
+    listed = client.get('/admin/prices', headers=admin()).json()[0]
+    for name in ('cached_input_per_million', 'cache_write_per_million'):
+        assert (listed[name] and Decimal(listed[name])) == (Decimal(rates[name]) if name in rates else None)
+    class Result(dict):
+        _hidden_params = {'magpie_reported_usage':raw}
+    async def completion(config, data):
+        return Result(choices=[{'index':0,'message':{'role':'assistant','content':'ok'},'finish_reason':'stop'}])
+    monkeypatch.setattr(providers, 'completion', completion)
+    assert client.post('/v1/chat/completions', headers={'Authorization':'Bearer '+key['key']},
+                       json={'model':'exaone-chat','messages':[{'role':'user','content':'x'}]}).status_code == 200
+    row = client.get('/admin/usage/requests', headers=admin()).json()[0]
+    assert (row['input_tokens'], row['cached_input_tokens'], row['cache_write_tokens'], row['output_tokens']) == expected
+    assert (row['estimated_cost'] and Decimal(row['estimated_cost'])) == (Decimal(cost) if cost else None)
+    summary = client.get('/admin/usage', headers=admin()).json()[0]
+    assert (summary['cached_input_tokens'], summary['cache_write_tokens']) == (row['cached_input_tokens'], row['cache_write_tokens'])
+
+
+def test_cache_rates_are_limited_to_token_prices_that_can_use_them(context):
+    client, _ = context
+    _, model_id, _ = configure(client, ['embedding'])
+    tokens = {'model_id':model_id, 'currency':'USD', 'basis':'tokens', 'input_per_million':'1', 'output_per_million':'0'}
+    for extra in ({'cached_input_per_million':'0.1'}, {'cache_write_per_million':'1'}, {'cached_input_per_million':'-1'}):
+        assert client.post('/admin/prices', headers=admin(), json={**tokens, **extra}).status_code == 422
+    question = {'model_id':model_id, 'currency':'USD', 'basis':'question', 'per_question':'1', 'cached_input_per_million':'0.1'}
+    assert client.post('/admin/prices', headers=admin(), json=question).status_code == 422
+    assert client.get('/admin/prices', headers=admin()).json() == []
+
+
+@pytest.mark.parametrize(('usage', 'expected'), [
+    # OpenAI includes reasoning in the output; xAI reports it next to the output.
+    ({'prompt_tokens':7,'completion_tokens':5,'total_tokens':12,'completion_tokens_details':{'reasoning_tokens':2}},
+     {'prompt_tokens':7,'completion_tokens':5,'total_tokens':12,'completion_tokens_details':{'reasoning_tokens':2}}),
+    ({'prompt_tokens':7,'completion_tokens':3,'total_tokens':12,'completion_tokens_details':{'reasoning_tokens':2}},
+     {'prompt_tokens':7,'completion_tokens':5,'total_tokens':12,'completion_tokens_details':{'reasoning_tokens':2}}),
+    ({'prompt_tokens':7,'completion_tokens':3,'total_tokens':20,'completion_tokens_details':{'reasoning_tokens':2}}, {'prompt_tokens':7}),
+    ({'prompt_tokens':7,'completion_tokens':3,'completion_tokens_details':{'reasoning_tokens':2}},
+     {'prompt_tokens':7,'completion_tokens':3,'completion_tokens_details':{'reasoning_tokens':2}}),
+    ({'prompt_tokens':7,'completion_tokens':3,'completion_tokens_details':{'reasoning_tokens':4}}, {'prompt_tokens':7}),
+    ({'prompt_tokens':7,'completion_tokens':3,'total_tokens':10,'completion_tokens_details':{'reasoning_tokens':True}}, {'prompt_tokens':7}),
+    # DeepSeek and Moonshot name cache hits differently. Null means not reported.
+    ({'prompt_tokens':7,'completion_tokens':3,'total_tokens':10,'prompt_cache_hit_tokens':4,'prompt_cache_miss_tokens':3},
+     {'prompt_tokens':7,'completion_tokens':3,'total_tokens':10,'prompt_tokens_details':{'cached_tokens':4}}),
+    ({'prompt_tokens':7,'completion_tokens':3,'total_tokens':10,'cached_tokens':4},
+     {'prompt_tokens':7,'completion_tokens':3,'total_tokens':10,'prompt_tokens_details':{'cached_tokens':4}}),
+    ({'prompt_tokens':7,'completion_tokens':3,'total_tokens':10,'cache_creation_input_tokens':4},
+     {'prompt_tokens':7,'completion_tokens':3,'total_tokens':10,'prompt_tokens_details':{'cached_tokens':0,'cache_write_tokens':4}}),
+    ({'prompt_tokens':7,'completion_tokens':3,'total_tokens':10,'prompt_tokens_details':{'cached_tokens':None},'completion_tokens_details':None},
+     {'prompt_tokens':7,'completion_tokens':3,'total_tokens':10}),
+    ({'prompt_tokens':7,'completion_tokens':3,'total_tokens':10,'prompt_tokens_details':{'cached_tokens':8}}, {'completion_tokens':3}),
+    ({'prompt_tokens':-7,'completion_tokens':3}, None),
+])
+def test_openai_style_usage_keeps_cache_and_reasoning_tokens(usage, expected):
+    assert providers.reported_token_counts(usage) == expected
+
+
 def test_cost_uses_registered_price_and_preserves_unknown_usage(context, monkeypatch):
     from decimal import Decimal
     client, _ = context
@@ -1816,6 +1892,12 @@ def test_typesafe_reported_zero_is_conservatively_unknown():
     ({'input_tokens':5,'output_tokens':2,'cached_tokens':1}, {'output_tokens':2}),
     ({'input_tokens':5,'output_tokens':2,'output_tokens_details':{'reasoning_tokens':1}}, {'input_tokens':5}),
     ({'input_tokens':-1,'output_tokens':2147483648}, None),
+    ({'input_tokens':5,'output_tokens':2,'total_tokens':7,'input_tokens_details':{'cached_tokens':1},'output_tokens_details':{'reasoning_tokens':1}},
+     {'input_tokens':5,'output_tokens':2,'total_tokens':7,'input_tokens_details':{'cached_tokens':1},'output_tokens_details':{'reasoning_tokens':1}}),
+    ({'input_tokens':5,'output_tokens':2,'total_tokens':8,'output_tokens_details':{'reasoning_tokens':1}},
+     {'input_tokens':5,'output_tokens':3,'total_tokens':8,'output_tokens_details':{'reasoning_tokens':1}}),
+    ({'input_tokens':5,'output_tokens':2,'total_tokens':9,'output_tokens_details':{'reasoning_tokens':1}}, {'input_tokens':5}),
+    ({'input_tokens':5,'output_tokens':2,'total_tokens':7,'cache_read_input_tokens':1}, {'output_tokens':2}),
 ])
 def test_decision_raw_usage_validation(usage, expected):
     assert providers.reported_decision_counts(usage) == expected
