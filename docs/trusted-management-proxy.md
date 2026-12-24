@@ -13,7 +13,16 @@ Inference keys (`mgp_`) remain independent and cannot manage providers/models.
 - `MAGPIE_PROXY_ISSUER`: exact trusted issuer string.
 - `MAGPIE_PROXY_AUDIENCE`: exact single installation-specific audience string.
 
-All three are required together. Configuration is loaded once: restart all API
+All three are required together. With Docker Compose, set them in `.env` and add
+the override file. There, `MAGPIE_PROXY_PUBLIC_KEY_FILE` is the absolute path of
+the key on the host; it is mounted read-only and must be readable by UID 10001:
+
+```bash
+docker compose -f docker-compose.yml -f deploy/compose.management-proxy.yml up --build -d
+```
+
+Without this override Compose does not pass the three values to the backend, and
+delegation stays disabled. Configuration is loaded once: restart all API
 instances after key/issuer/audience changes and coordinate the trusted signer.
 Use network policies to restrict the native management API to that backend.
 A valid proxy configuration can satisfy management readiness without creating a
@@ -26,6 +35,9 @@ execution rights. No automatic storage or provider selection is implied.
 Required claims: `iss`, exact string `aud`, canonical UUID `sub`, integer `iat`,
 `nbf=iat`, integer `exp` (1..60 seconds after iat), canonical UUID `jti`,
 `actor_kind=human|agent`, `scope`, `method`, `target`, `body_sha256`.
+`iat`, `nbf` and `exp` are checked with a tolerance of 5 seconds for clock
+differences between the signer and this host. Keep both clocks synchronized. The
+signed lifetime limit of 60 seconds and write replay protection are unchanged.
 The target is the exact native path and raw query, without scheme/host. The
 body hash covers exact transmitted bytes, including whitespace. Agent claims
 also require a canonical UUID `agent_id`; human claims cannot contain that field.
@@ -50,7 +62,7 @@ use a different DB/identity. Audit evidence is not proof of external delivery or
 provider billing. Normal audit records carry a nullable `proxy_request_id`.
 No plaintext token/body/credential is persisted in the delegation table.
 
-Apply Alembic0029 with the migration owner before new code. Runtime needs the
+Apply Alembic migrations with the migration owner before new code. Runtime needs the
 reviewed table/sequence rights, not a migration-owner password. Backup/restore
 must preserve consumed identities and audit together. Older restored backups or
 independently running DBs can weaken replay evidence; this is not HA/fencing.

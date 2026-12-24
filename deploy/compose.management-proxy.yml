@@ -1,0 +1,10 @@
+# Optional trusted management proxy; see docs/trusted-management-proxy.md.
+# Usage: docker compose -f docker-compose.yml -f deploy/compose.management-proxy.yml up --build -d
+services:
+  backend:
+    environment:
+      MAGPIE_PROXY_PUBLIC_KEY_FILE: /run/magpie-proxy/public.pem
+      MAGPIE_PROXY_ISSUER: ${MAGPIE_PROXY_ISSUER:?Set MAGPIE_PROXY_ISSUER in .env}
+      MAGPIE_PROXY_AUDIENCE: ${MAGPIE_PROXY_AUDIENCE:?Set MAGPIE_PROXY_AUDIENCE in .env}
+    volumes:
+      - ${MAGPIE_PROXY_PUBLIC_KEY_FILE:?Set MAGPIE_PROXY_PUBLIC_KEY_FILE to an absolute public key path}:/run/magpie-proxy/public.pem:ro

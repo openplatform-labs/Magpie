@@ -75,6 +75,15 @@ def test_invalid_claims_fail_closed(context, signing, change):
     assert client.get('/admin/providers', headers=headers).status_code == 401
 
 
+@pytest.mark.parametrize(('offset', 'status'), [(3, 200), (-48, 200), (30, 401), (-55, 401)])
+def test_small_clock_differences_are_tolerated(context, signing, offset, status):
+    client, _ = context
+    issue, _ = signing
+    issued = int(time.time()) + offset
+    headers, _ = issue(changes={'iat':issued, 'nbf':issued, 'exp':issued+45})
+    assert client.get('/admin/providers', headers=headers).status_code == status
+
+
 def test_unknown_header_and_wrong_signature_are_rejected(context, signing):
     client, _ = context
     issue, _ = signing

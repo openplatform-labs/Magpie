@@ -19,6 +19,10 @@ from sqlalchemy.orm import Session
 
 from .models import TrustedProxyRequest
 
+# Tolerate ordinary clock differences between the signer and this host. Write
+# replays stay blocked: consumed identities are kept for at least two days.
+CLOCK_SKEW_SECONDS = 5
+
 
 @lru_cache
 def configuration():
@@ -52,7 +56,7 @@ def verified_claims(raw, method, target, body):
         if set(header) != {'alg', 'typ'} or header['alg'] != 'ES256' or header['typ'] != 'JWT':
             raise ValueError()
         claims = jwt.decode(raw, key, algorithms=['ES256'], issuer=issuer, audience=audience,
-                            leeway=0, options={'require': ['iss', 'aud', 'sub', 'iat', 'nbf', 'exp', 'jti',
+                            leeway=CLOCK_SKEW_SECONDS, options={'require': ['iss', 'aud', 'sub', 'iat', 'nbf', 'exp', 'jti',
                                                           'scope', 'method', 'target', 'body_sha256', 'actor_kind']})
         if claims['aud'] != audience:
             raise ValueError()
