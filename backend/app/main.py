@@ -966,7 +966,11 @@ def reset_admin_password(user_id: int, body: NewPassword, db: DB, actor: Admin):
 
 @app.post("/admin/sessions", status_code=201)
 def login(body: AdminCredentials, request: Request, db: DB):
-    device = login_device(body.username, request.cookies.get(LOGIN_DEVICE_COOKIE))
+    marker = request.cookies.get(LOGIN_DEVICE_COOKIE)
+    device = None
+    if marker:
+        stored = db.scalar(select(AdminUser.password_hash).where(AdminUser.username == body.username))
+        device = login_device(body.username, stored or DUMMY_PASSWORD_HASH, marker)
     rate_limit.login_attempt(db, body.username, request.client.host if request.client else "unknown", device)
     user = db.scalar(select(AdminUser).where(AdminUser.username == body.username))
     observed_hash = user.password_hash if user else DUMMY_PASSWORD_HASH
@@ -986,7 +990,7 @@ def login(body: AdminCredentials, request: Request, db: DB):
     observability.audit(db, "admin.login", "admin_user", user.id, actor=f"admin:{user.id}")
     commit(db)
     response = JSONResponse({"token": raw, "expires_at": expires_at.isoformat()}, status_code=201, headers={"Cache-Control": "no-store"})
-    if marker := new_login_device(body.username):
+    if marker := new_login_device(body.username, observed_hash):
         response.set_cookie(LOGIN_DEVICE_COOKIE, marker, max_age=LOGIN_DEVICE_SECONDS, path="/admin/sessions",
                             secure=request.url.scheme == "https", httponly=True, samesite="strict")
     return response

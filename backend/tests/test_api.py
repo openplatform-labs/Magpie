@@ -1402,24 +1402,62 @@ def test_failed_logins_by_others_do_not_lock_out_a_known_browser(context, monkey
 def test_login_device_marker_is_bound_limited_and_not_a_credential(context, monkeypatch):
     from app import main, security
     freeze_login_window(monkeypatch)
-    client, _ = context
+    client, engine = context
     monkeypatch.setattr(main, 'password_verify', lambda password, stored: password == 'correct admin password')
-    marker = security.new_login_device('main-admin')
-    assert security.login_device('main-admin', marker) == marker.split('.')[0]
+    assert client.post('/admin/users', headers=admin(), json={'username':'main-admin','password':'correct admin password'}).status_code == 201
+    with Session(engine) as db:
+        stored = db.scalar(main.select(main.AdminUser.password_hash))
+    marker = security.new_login_device('main-admin', stored)
+    assert security.login_device('main-admin', stored, marker) == marker.split('.')[0]
     body, signature = marker.rsplit('.', 1)
     device, expires = body.split('.')
     for value in (None, '', 'x', body, f'{device}.{int(expires) + 1}.{signature}', f'{body}.{"0" * 64}', marker + '\n'):
-        assert security.login_device('main-admin', value) is None
-    assert security.login_device('other-admin', marker) is None
+        assert security.login_device('main-admin', stored, value) is None
+    assert security.login_device('other-admin', stored, marker) is None
+    assert security.login_device('main-admin', security.password_hash('another admin password'), marker) is None
     with monkeypatch.context() as later:
         later.setattr(security.time, 'time', lambda: int(expires) + 1)
-        assert security.login_device('main-admin', marker) is None
-    assert client.post('/admin/users', headers=admin(), json={'username':'main-admin','password':'correct admin password'}).status_code == 201
+        assert security.login_device('main-admin', stored, marker) is None
     headers = {'Cookie': f'{security.LOGIN_DEVICE_COOKIE}={marker}'}
     wrong = {'username':'main-admin', 'password':'not the right password'}
     assert [client.post('/admin/sessions', headers=headers, json=wrong).status_code for _ in range(11)] == [401] * 10 + [429]
     monkeypatch.setenv('MAGPIE_ENCRYPTION_KEY', '')
-    assert security.new_login_device('main-admin') is None and security.login_device('main-admin', marker) is None
+    assert security.new_login_device('main-admin', stored) is None and security.login_device('main-admin', stored, marker) is None
+
+
+def test_login_device_markers_share_a_limit_and_end_with_the_password(context, monkeypatch):
+    freeze_login_window(monkeypatch)
+    client, _ = context
+    account = {'username':'main-admin', 'password':'correct admin password'}
+    assert client.post('/admin/users', headers=admin(), json=account).status_code == 201
+    markers = []
+    for _ in range(4):
+        client.cookies.clear()
+        session = client.post('/admin/sessions', json=account)
+        markers.append(session.headers['set-cookie'].split(';')[0])
+    client.cookies.clear()
+    from app import main
+    monkeypatch.setattr(main, 'password_verify', lambda password, stored: False)
+    def attempts(cookies):
+        return [client.post('/admin/sessions', headers={'Cookie':cookie}, json={**account, 'password':'not the right password'}).status_code
+                for cookie in cookies for _ in range(10)]
+    # Collecting markers does not multiply the number of guesses.
+    assert attempts(markers) == [401] * 30 + [429] * 10
+    headers = {'Authorization':'Bearer ' + session.json()['token']}
+    assert client.put('/admin/users/1/password', headers=headers, json={'password':'replaced admin password'}).status_code == 200
+    # After a password change the old markers count as unknown browsers; four of ten attempts were used above.
+    assert attempts(markers) == [401] * 6 + [429] * 34
+
+
+def test_forged_addresses_cannot_bypass_every_login_limit(context, monkeypatch):
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+    from app import main
+    freeze_login_window(monkeypatch)
+    monkeypatch.setattr(main, 'password_verify', lambda password, stored: False)
+    local = TestClient(ProxyHeadersMiddleware(app, trusted_hosts='172.16.0.0/12'), client=('172.20.0.1', 1))
+    codes = [local.post('/admin/sessions', headers={'X-Forwarded-For':f'192.0.2.{index % 250}'},
+                        json={'username':f'user-{index}', 'password':'not the right password'}).status_code for index in range(305)]
+    assert codes == [401] * 300 + [429] * 5
 
 
 def test_login_limit_uses_the_client_address_from_a_trusted_proxy_only(context, monkeypatch):

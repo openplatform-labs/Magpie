@@ -53,7 +53,13 @@ def login_attempt(db, username, peer, device=None):
     # address only for proxies listed in FORWARDED_ALLOW_IPS. A browser that has
     # signed in to this account before has its own counter: anyone can exhaust the
     # shared ones, including every client that arrives through the same proxy.
-    scopes = [('device:' + device, 10)] if device else [('user:' + username.casefold(), 10), ('peer:' + peer, 50)]
+    if device:
+        # Each login issues a new marker, so all markers of an account share a limit.
+        scopes = [('device:' + device, 10), ('known:' + username.casefold(), 30)]
+    else:
+        # The last limit holds even if a client reaches the backend directly from
+        # a trusted network and sends a different address with every request.
+        scopes = [('user:' + username.casefold(), 10), ('peer:' + peer, 50), ('unknown-browsers', 300)]
     for scope, maximum in scopes:
         statement = insert(counter).values(scope_hash=hash_key(scope), window_start=window, count=1)
         statement = statement.on_conflict_do_update(
