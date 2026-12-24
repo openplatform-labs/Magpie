@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.models import AuditLog, ProviderConnection, TrustedProxyRequest
 from app.trusted_proxy import configuration
-from test_api import context
+from test_api import context, record_loop_queries
 
 
 @pytest.fixture
@@ -73,6 +73,15 @@ def test_invalid_claims_fail_closed(context, signing, change):
     issue, _ = signing
     headers, _ = issue(changes=change)
     assert client.get('/admin/providers', headers=headers).status_code == 401
+
+
+@pytest.mark.parametrize(('offset', 'status'), [(3, 200), (-48, 200), (30, 401), (-55, 401)])
+def test_small_clock_differences_are_tolerated(context, signing, offset, status):
+    client, _ = context
+    issue, _ = signing
+    issued = int(time.time()) + offset
+    headers, _ = issue(changes={'iat':issued, 'nbf':issued, 'exp':issued+45})
+    assert client.get('/admin/providers', headers=headers).status_code == status
 
 
 def test_unknown_header_and_wrong_signature_are_rejected(context, signing):
@@ -156,3 +165,15 @@ def test_owned_request_lookup_does_not_disclose_other_subject(context, signing):
     assert result.json()['audits'][0]['action'] == 'provider.create'
     other, _ = issue(target=target, changes={'sub':str(uuid.uuid4())})
     assert client.get(target, headers=other).status_code == 404
+
+
+def test_admin_authentication_does_not_query_on_the_event_loop(context, signing):
+    client, db = context
+    issue, _ = signing
+    on_loop = record_loop_queries(db)
+    assert client.get('/admin/providers', headers={'Authorization':'Bearer '+'a'*40}).status_code == 200
+    assert client.get('/admin/providers', headers={'Authorization':'Bearer mga_unknown'}).status_code == 401
+    body = json.dumps({'name':'off-loop','provider_type':'openai'}).encode()
+    headers, _ = issue('POST', body=body)
+    assert client.post('/admin/providers', content=body, headers=headers).status_code == 201
+    assert on_loop and not any(on_loop)

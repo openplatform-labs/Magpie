@@ -9,7 +9,7 @@ from decimal import Decimal, ROUND_CEILING
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from .models import AuditLog, ModelPrice, UsageRecord
-from .providers import as_dict, apply_generation_usage, UPSTREAM_TIMEOUT_SECONDS
+from .providers import as_dict, apply_generation_usage, cache_token_counts, UPSTREAM_TIMEOUT_SECONDS
 
 logger = logging.getLogger(__name__)
 STREAM_CLOSE_TIMEOUT_SECONDS = 2.0
@@ -33,6 +33,18 @@ def begin(db, key_id, model_id, operation, question_count=None, pricing_version=
     db.flush()
     db.commit()  # The request record commits before the provider call.
     return request_id, time.monotonic()
+
+
+def input_token_cost(price, tokens, cached, written):
+    """Price input tokens, including the cached part, times one million."""
+    if written and price.cache_write_per_million is None:
+        # Cache writes can cost more than ordinary input: do not underestimate.
+        return None
+    # Without a registered rate, cached reads are counted at the input rate. They
+    # never cost more than that, so the estimate is an upper bound.
+    cached_rate = price.input_per_million if price.cached_input_per_million is None else price.cached_input_per_million
+    return (price.input_per_million * (tokens - cached - written) + cached_rate * cached
+            + (price.cache_write_per_million or 0) * written)
 
 
 def end(bind, request_id, started, status, usage=None):
@@ -61,8 +73,14 @@ def end(bind, request_id, started, status, usage=None):
             row.total_tokens = count('total_tokens')
             if row.total_tokens is not None and row.total_tokens < (row.input_tokens or 0) + (row.output_tokens or 0):
                 invalid_usage = True
+            cache = cache_token_counts(usage)
+            cached, written = cache or (None, None)
+            if cache is None or (row.input_tokens is not None and (cached or 0) + (written or 0) > row.input_tokens):
+                invalid_usage = True
             if invalid_usage:
                 row.input_tokens = row.output_tokens = row.total_tokens = None
+            if row.input_tokens is not None:
+                row.cached_input_tokens, row.cache_write_tokens = cached, written
             price = db.get(ModelPrice, row.price_id) if row.price_id else None
             if status == 'success' and price:
                 cost = None
@@ -70,10 +88,12 @@ def end(bind, request_id, started, status, usage=None):
                     cost = price.per_question * row.question_count
                 elif price.basis == 'tokens' and not invalid_usage:
                     # A zero rate needs no reported usage for that dimension.
-                    inp = row.input_tokens if row.input_tokens is not None else (0 if price.input_per_million == 0 else None)
+                    input_cost = Decimal(0) if price.input_per_million == 0 and row.input_tokens is None else None
+                    if row.input_tokens is not None:
+                        input_cost = input_token_cost(price, row.input_tokens, cached or 0, written or 0)
                     out = row.output_tokens if row.output_tokens is not None else (0 if price.output_per_million == 0 else None)
-                    if inp is not None and out is not None:
-                        cost = (price.input_per_million * inp + price.output_per_million * out) / Decimal(1000000)
+                    if input_cost is not None and out is not None:
+                        cost = (input_cost + price.output_per_million * out) / Decimal(1000000)
                 if cost is not None:
                     cost = cost.quantize(Decimal("0.0000000001"), rounding=ROUND_CEILING)
                     row.estimated_cost, row.currency = cost, price.currency

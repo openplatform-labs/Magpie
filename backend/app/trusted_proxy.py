@@ -19,6 +19,10 @@ from sqlalchemy.orm import Session
 
 from .models import TrustedProxyRequest
 
+# Tolerate ordinary clock differences between the signer and this host. Write
+# replays stay blocked: consumed identities are kept for at least two days.
+CLOCK_SKEW_SECONDS = 5
+
 
 @lru_cache
 def configuration():
@@ -52,7 +56,7 @@ def verified_claims(raw, method, target, body):
         if set(header) != {'alg', 'typ'} or header['alg'] != 'ES256' or header['typ'] != 'JWT':
             raise ValueError()
         claims = jwt.decode(raw, key, algorithms=['ES256'], issuer=issuer, audience=audience,
-                            leeway=0, options={'require': ['iss', 'aud', 'sub', 'iat', 'nbf', 'exp', 'jti',
+                            leeway=CLOCK_SKEW_SECONDS, options={'require': ['iss', 'aud', 'sub', 'iat', 'nbf', 'exp', 'jti',
                                                           'scope', 'method', 'target', 'body_sha256', 'actor_kind']})
         if claims['aud'] != audience:
             raise ValueError()
@@ -87,12 +91,12 @@ def verified_claims(raw, method, target, body):
         raise HTTPException(401, 'Invalid credentials') from None
 
 
-async def authenticate(request, db, raw):
+def authenticate(request, db, raw, body):
     target = request.scope.get('raw_path', request.url.path.encode()).decode('ascii')
     query = request.scope.get('query_string', b'')
     if query:
         target += '?' + query.decode('ascii')
-    claims = verified_claims(raw, request.method, target, await request.body())
+    claims = verified_claims(raw, request.method, target, body)
     actor = 'px:' + hashlib.sha256(('\0'.join([claims['iss'], claims['sub'], claims['actor_kind'], claims.get('agent_id', '')])).encode()).hexdigest()[:24]
     request.state.proxy_claims = claims
     if request.method != 'GET':

@@ -30,7 +30,7 @@ Cerebras, Novita, Synthetic과 SambaNova는 각 공급자의 모델 목록 API�
 
 ## 로컬 실행
 
-2026-11-14 기준 PostgreSQL 19는 RC 2이므로 `postgres:19rc2`를 사용합니다. 정식 출시 후 이미지와 호환성을 재검증합니다.
+PostgreSQL 19 정식 이미지 `postgres:19`를 사용합니다. `postgres:19rc2`로 만든 기존 볼륨이 있다면 [운영 문서](docs/operations.md)의 전환 안내에 따라 먼저 백업하세요.
 
 1. `.env.example`을 `.env`로 복사하고 DB 비밀번호와 `DATABASE_URL`을 일치시킵니다. URL의 특수문자는 인코딩합니다.
 2. `MAGPIE_ADMIN_TOKEN`을 충분히 긴 임의 값(32~512자), `MAGPIE_ENCRYPTION_KEY`를 Fernet 키로 설정합니다. 공개 예제 토큰을 그대로 쓰면 최초 관리자 인증과 준비 상태가 거부됩니다. 예: `python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'` (cryptography 설치 필요). 두 값은 비밀로 관리합니다.
@@ -56,13 +56,14 @@ Cerebras, Novita, Synthetic과 SambaNova는 각 공급자의 모델 목록 API�
 - `POST /v1/embeddings`: 임베딩 호출
 - `PUT /admin/models/{id}/capabilities/{operation}/verification`, `GET /admin/models/{id}/verification-history`: 작업별 검증 상태 및 관리자 근거 기록
 - `POST /v1/decisions`: 텍스트·이미지와 predicate·choice·score 질문을 TypeSafe Jev 또는 OpenAI Decisions로 전달
-- `POST /admin/prices`, `GET /admin/prices`: 모델 가격 이력
+- `POST /admin/prices`, `GET /admin/prices`: 모델 가격 이력 (화면: 모델의 **가격** 버튼)
+- `GET /admin/users`, `PUT /admin/users/{id}/password`: 관리자 계정 목록과 비밀번호 변경 (화면: **관리자 계정**)
 - `GET /admin/metrics`, `/admin/usage`, `/admin/usage/requests`: 요청 현황과 작업·기간·모델·키별 집계 및 최근 요청
 - `GET /admin/audit`: 최근 관리자 작업 이력
 - `GET /admin/operational-status`, `PUT /admin/operational-policy`: DB 크기 및 오래된 미완료 요청 상태와 조회 기준 설정
-- `POST /admin/retention/preview`, `POST /admin/retention/apply`: 이력 삭제 미리보기·수동 적용
+- `POST /admin/retention/preview`, `POST /admin/retention/apply`: 이력 삭제 미리보기·수동 적용 (화면: **사용량 · 감사**의 **이력 정리**)
 
-관리 API는 `Authorization: Bearer <관리자 토큰>`이 필요합니다. API 요청 필드는 현재 명시된 일부만 허용되며 나머지는 오류로 반환합니다. 모델 별칭은 영숫자, 점, 하이픈, 밑줄을 허용하며 공급자 모델 ID는 슬래시와 콜론도 허용합니다. 사용자 정의 공급자 주소는 운영자 허용 목록에 있어야 합니다. 공급자별로 지원하지 않는 기능은 미지원입니다. `/v1` 오류는 OpenAI 형태로 정규화하지만 완전한 호환성은 아직 검증되지 않았습니다.
+관리 API는 `Authorization: Bearer <관리자 토큰>`이 필요합니다. API 요청 필드는 현재 명시된 일부만 허용되며 나머지는 오류로 반환합니다. `/v1` 오류 메시지와 `param`은 거부된 필드 이름을 알려 주며 전송한 값은 포함하지 않습니다. 모델 별칭은 영숫자, 점, 하이픈, 밑줄을 허용하며 공급자 모델 ID는 슬래시와 콜론도 허용합니다. 사용자 정의 공급자 주소는 운영자 허용 목록에 있어야 합니다. 공급자별로 지원하지 않는 기능은 미지원입니다. `/v1` 오류는 OpenAI 형태로 정규화하지만 완전한 호환성은 아직 검증되지 않았습니다.
 
 모델 등록 후 호출하는 방법은 [생성형·임베딩·판단형 API 예시](docs/api-examples.md)를 참조하세요.
 
@@ -70,7 +71,7 @@ Cerebras, Novita, Synthetic과 SambaNova는 각 공급자의 모델 목록 API�
 
 - 백엔드: `cd backend && uv sync && uv run python -m pytest -q` (모의 공급자, Python 소켓의 IP 연결과 DNS 조회 차단)
 - PostgreSQL 통합 검증: `docker compose exec -T backend python - < backend/tests/postgres_smoke.py` (임시 DB 생성·정리 권한 필요)
-- 프런트엔드: `cd frontend && npm ci && npm run build` (Node 26 등 Angular 22 지원 버전 필요)
+- 프런트엔드: `cd frontend && npm ci && npm run build` (Node 26 등 Angular 22 지원 버전 필요). 개발 서버 `npm start`는 이 컴퓨터(`localhost:4200`)에서만 접속할 수 있습니다.
 - API 문서: 로컬 백엔드 `/docs`
 
 자세한 설계 및 구현 단계는 [통합 설계](docs/architecture.md), 단계별 근거와 남은 검증은 [검증 상태](docs/verification-status.md), 백업·복구는 [운영 문서](docs/operations.md)를 참조하세요.
@@ -92,7 +93,7 @@ TypeSafe 이미지 판단은 실험적 기능입니다. `/v1/decisions`에 `Type
 
 `/v1/decisions`는 LiteLLM Decisions 형식의 텍스트 또는 인라인 이미지 `input`과 `questions` 배열을 사용합니다. TypeSafe Jev와 OpenAI 연결에서 `predicate`, `choice`, `score`를 지원합니다. `box`는 이미지 사용에 동의한 TypeSafe 연결에서만 사용할 수 있습니다. 스트리밍과 `safety_identifier`는 제공하지 않습니다. 실제 공급자 호출과 모델별 기능은 검증하지 않았습니다.
 
-요청에 허용된 모델과 작업을 확인한 후 요청 상태를 `started`로 저장합니다. 공급자 결과에 따라 `success`, `error`, 스트림 취소 시 `interrupted`로 기록합니다. 프로세스가 비정상 종료되거나 완료 기록에 실패하면 `started`가 남을 수 있으며, 사용량 집계는 청구 원장이 아닙니다. 공급자가 사용량을 반환하지 않으면 토큰은 NULL입니다. 스트리밍 사용량은 공급자별 원본 이벤트에서 확인 가능한 값만 기록하며, 확인할 수 없는 어댑터는 미확인으로 남깁니다. 자세한 조건은 운영 문서를 참조하세요. 관리자가 모델별 가격을 등록하면 그 시점부터 가격과 토큰 또는 판단 질문 수를 기준으로 추정 비용을 계산합니다. 모델의 공급자 또는 실제 모델 ID를 바꾸면 새 가격을 등록해야 합니다. 금액은 실제 청구 금액이 아닙니다.
+요청에 허용된 모델과 작업을 확인한 후 요청 상태를 `started`로 저장합니다. 공급자 결과에 따라 `success`, `error`, 스트림 취소 시 `interrupted`로 기록합니다. 프로세스가 비정상 종료되거나 완료 기록에 실패하면 `started`가 남을 수 있으며, 사용량 집계는 청구 원장이 아닙니다. 공급자가 사용량을 반환하지 않으면 토큰은 NULL입니다. 스트리밍 사용량은 공급자별 원본 이벤트에서 확인 가능한 값만 기록하며, 확인할 수 없는 어댑터는 미확인으로 남깁니다. 자세한 조건은 운영 문서를 참조하세요. 관리자가 모델별 가격을 등록하면 그 시점부터 가격과 토큰 또는 판단 질문 수를 기준으로 추정 비용을 계산합니다. 캐시 입력 단가는 선택적으로 별도 등록할 수 있습니다. 모델의 공급자 또는 실제 모델 ID를 바꾸면 새 가격을 등록해야 합니다. 금액은 실제 청구 금액이 아닙니다.
 
 감사 이력은 성공한 공급자 등록·키 교체, 모델 등록, 클라이언트 키 발급·폐기를 같은 DB 트랜잭션으로 기록합니다. 계정별 로그인 성공·실패와 인증된 관리 요청의 실패도 기록합니다. 부트스트랩 작업에는 bootstrap이 기록됩니다. 프롬프트, 응답, 비밀값은 사용량과 감사 이력에 저장하지 않습니다.
 

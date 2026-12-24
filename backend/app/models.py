@@ -114,6 +114,9 @@ class UsageRecord(Base):
     duration_ms: Mapped[int | None] = mapped_column(Integer)
     input_tokens: Mapped[int | None] = mapped_column(Integer)
     output_tokens: Mapped[int | None] = mapped_column(Integer)
+    # Parts of input_tokens. NULL means that the provider did not report them.
+    cached_input_tokens: Mapped[int | None] = mapped_column(Integer)
+    cache_write_tokens: Mapped[int | None] = mapped_column(Integer)
     total_tokens: Mapped[int | None] = mapped_column(Integer)
     question_count: Mapped[int | None] = mapped_column(Integer)
     price_id: Mapped[int | None] = mapped_column(ForeignKey("model_prices.id"))
@@ -188,6 +191,8 @@ class ModelPrice(Base):
     basis: Mapped[str] = mapped_column(String(20))
     input_per_million: Mapped[Decimal | None] = mapped_column(Numeric(18, 8))
     output_per_million: Mapped[Decimal | None] = mapped_column(Numeric(18, 8))
+    cached_input_per_million: Mapped[Decimal | None] = mapped_column(Numeric(18, 8))
+    cache_write_per_million: Mapped[Decimal | None] = mapped_column(Numeric(18, 8))
     per_question: Mapped[Decimal | None] = mapped_column(Numeric(18, 8))
 
 

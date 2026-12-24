@@ -5,6 +5,7 @@ import hmac
 import logging
 import math
 import os
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -27,7 +28,7 @@ from .database import engine
 from .request_limit import BodyLimitMiddleware
 from .models import AdminSession, AdminUser, BootstrapLock, CatalogLock, AuditLog, BudgetReservation, CapabilityVerificationEvent, KeyBudget, OperationalPolicy, ClientKey, ClientKeyGrant, ModelCapability, ModelPrice, ModelRegistration, ProviderConnection, UsageRecord
 from . import observability, providers, rate_limit
-from .security import cipher, decrypt_secret, encrypt_secret, hash_key, new_client_key, password_hash, password_verify, valid_bootstrap_token
+from .security import LOGIN_DEVICE_COOKIE, LOGIN_DEVICE_SECONDS, cipher, decrypt_secret, encrypt_secret, hash_key, login_device, new_client_key, new_login_device, password_hash, password_verify, valid_bootstrap_token
 
 app = FastAPI(title="Magpie", version="0.2.0")
 app.add_middleware(BodyLimitMiddleware)
@@ -35,7 +36,7 @@ DUMMY_PASSWORD_HASH = password_hash("unused-dummy-password")
 logger = logging.getLogger(__name__)
 
 
-def audit_admin_failure(request: Request, status: int):
+async def audit_admin_failure(request: Request, status: int):
     """Audit authenticated management failures without persisting request data.
 
     Unauthenticated attempts are deliberately excluded here to avoid allowing
@@ -49,27 +50,50 @@ def audit_admin_failure(request: Request, status: int):
         return
     # Route templates are server-defined; never store a raw path or request input.
     target = f"{request.method} {route.path} {status}"[:100]
-    try:
-        db.rollback()
-        observability.audit(db, "admin.request.failed", "admin_endpoint", target, actor=actor)
-        db.commit()
-    except Exception:
-        db.rollback()
-        logger.warning("Failed to persist admin failure audit")
+    def record():
+        try:
+            db.rollback()
+            observability.audit(db, "admin.request.failed", "admin_endpoint", target, actor=actor)
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.warning("Failed to persist admin failure audit")
+    await db_work(record)
+
+
+def client_error_details(exc) -> dict:
+    """Name the rejected parameter, never its value: values can contain secrets."""
+    error = next(iter(exc.errors()), {})
+    location = error.get('loc') or ()
+    name = location[1] if len(location) > 1 and location[0] == 'body' else None
+    name = name if isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9_]{1,64}', name) else None
+    kind, message = error.get('type'), 'Invalid request'
+    if kind == 'json_invalid':
+        message = 'Request body is not valid JSON'
+    elif kind == 'value_error':
+        # Raised by the request models in this module with fixed messages.
+        message += ': ' + error['msg'].removeprefix('Value error, ')
+    elif name and kind == 'extra_forbidden':
+        message = f"Unsupported parameter: '{name}'"
+    elif name and kind == 'missing':
+        message = f"Missing required parameter: '{name}'"
+    elif name:
+        message = f"Invalid value for parameter: '{name}'"
+    return {"message": message, "type": "invalid_request_error", "param": name, "code": "invalid_request"}
 
 
 @app.exception_handler(RequestValidationError)
 async def validation_error(request, exc):
     # Validation errors can contain plaintext secrets in their input fields.
-    audit_admin_failure(request, 422)
+    await audit_admin_failure(request, 422)
     if request.url.path.startswith("/v1/"):
-        return JSONResponse(status_code=400, content={"error": {"message": "Invalid request", "type": "invalid_request_error", "code": "invalid_request"}})
+        return JSONResponse(status_code=400, content={"error": client_error_details(exc)})
     return JSONResponse(status_code=422, content={"detail": [{"loc": e["loc"], "msg": e["msg"], "type": e["type"]} for e in exc.errors()]})
 
 
 @app.exception_handler(StarletteHTTPException)
 async def http_error(request, exc):
-    audit_admin_failure(request, exc.status_code)
+    await audit_admin_failure(request, exc.status_code)
     if request.url.path.startswith("/v1/"):
         categories = {400: ("invalid_request_error", "invalid_request"), 401: ("authentication_error", "invalid_api_key"),
                       403: ("permission_error", "model_access_denied"), 404: ("invalid_request_error", "not_found"),
@@ -82,7 +106,7 @@ async def http_error(request, exc):
 
 @app.exception_handler(Exception)
 async def unexpected_error(request, exc):
-    audit_admin_failure(request, 500)
+    await audit_admin_failure(request, 500)
     if request.url.path.startswith('/v1/'):
         return JSONResponse(status_code=500, content={"error": {"message": "Internal server error", "type": "api_error", "code": "internal_error"}})
     return JSONResponse(status_code=500, content={"detail": "Internal server error"})
@@ -91,7 +115,7 @@ async def unexpected_error(request, exc):
 @app.exception_handler(SQLAlchemyError)
 async def database_error(request, exc):
     # Database exceptions can contain SQL parameters or connection details.
-    audit_admin_failure(request, 503)
+    await audit_admin_failure(request, 503)
     if request.url.path.startswith('/v1/'):
         return JSONResponse(status_code=503, content={"error": {"message": "Database unavailable", "type": "api_error", "code": "database_unavailable"}})
     return JSONResponse(status_code=503, content={"detail": "Database unavailable"})
@@ -153,13 +177,25 @@ def db_session():
 
 
 DB = Annotated[Session, Depends(db_session)]
-async def admin_auth(request: Request, db: DB, authorization: str | None = Header(default=None)) -> str:
+
+
+async def delegated_body(request: Request, authorization: str | None = Header(default=None)) -> bytes | None:
+    """Read the exact signed bytes; the only authentication step that needs the event loop."""
+    if authorization and authorization.startswith("Bearer mgd_"):
+        return await request.body()
+    return None
+
+
+# Keep this synchronous: FastAPI then runs its blocking database work in a worker
+# thread, so a slow lookup cannot stall every other request and stream.
+def admin_auth(request: Request, db: DB, signed_body: Annotated[bytes | None, Depends(delegated_body)],
+               authorization: str | None = Header(default=None)) -> str:
     raw = authorization.removeprefix("Bearer ") if authorization and authorization.startswith("Bearer ") else ""
     if raw.startswith('mgd_'):
         if len(raw) > 4096:
             raise HTTPException(401, "Invalid credentials")
         from .trusted_proxy import authenticate
-        return await authenticate(request, db, raw[4:])
+        return authenticate(request, db, raw[4:], signed_body)
     if len(raw) > 512:
         raise HTTPException(401, "Invalid credentials")
     session = db.scalar(select(AdminSession).join(AdminUser, AdminSession.user_id == AdminUser.id).where(
@@ -318,19 +354,37 @@ class PriceIn(StrictModel):
     basis: Literal["tokens", "question"]
     input_per_million: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=8)
     output_per_million: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=8)
+    cached_input_per_million: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=8)
+    cache_write_per_million: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=8)
     per_question: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=8)
 
     @model_validator(mode="after")
     def validate_rates(self):
         if self.basis == "tokens" and (self.input_per_million is None or self.output_per_million is None or self.per_question is not None):
             raise ValueError("token pricing requires both token rates")
-        if self.basis == "question" and (self.per_question is None or self.input_per_million is not None or self.output_per_million is not None):
+        if self.basis == "question" and (self.per_question is None or any(rate is not None for rate in (
+                self.input_per_million, self.output_per_million, self.cached_input_per_million, self.cache_write_per_million))):
             raise ValueError("question pricing requires only a per-question rate")
         return self
 
 
 class ActiveIn(StrictModel):
     active: bool
+
+
+def validate_response_format(value: dict[str, Any] | None) -> None:
+    if value is None:
+        return
+    if value in ({'type': 'text'}, {'type': 'json_object'}):
+        return
+    schema = value.get('json_schema')
+    if (set(value) != {'type', 'json_schema'} or value['type'] != 'json_schema' or not isinstance(schema, dict)
+            or set(schema) - {'name', 'description', 'schema', 'strict'}
+            or not isinstance(schema.get('name'), str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', schema['name'])
+            or not isinstance(schema.get('schema'), dict)
+            or not isinstance(schema.get('description', ''), str)
+            or not isinstance(schema.get('strict'), (bool, type(None)))):
+        raise ValueError('unsupported response_format')
 
 
 class ChatIn(BaseModel):
@@ -346,13 +400,26 @@ class ChatIn(BaseModel):
     tool_choice: str | dict[str, Any] | None = None
     reasoning_effort: str | None = None
     stream_options: dict[str, Any] | None = None
+    stop: Annotated[str, Field(min_length=1, max_length=1000)] | Annotated[
+        list[Annotated[str, Field(min_length=1, max_length=1000)]], Field(min_length=1, max_length=4)] | None = None
+    response_format: dict[str, Any] | None = None
+    seed: int | None = Field(default=None, strict=True, ge=-2**63, lt=2**63)
+    n: int | None = Field(default=None, strict=True, ge=1, le=128)
+    user: str | None = Field(default=None, min_length=1, max_length=512)
+    presence_penalty: float | None = Field(default=None, strict=True, ge=-2, le=2, allow_inf_nan=False)
+    frequency_penalty: float | None = Field(default=None, strict=True, ge=-2, le=2, allow_inf_nan=False)
+    logprobs: bool | None = Field(default=None, strict=True)
+    top_logprobs: int | None = Field(default=None, strict=True, ge=0, le=20)
+    logit_bias: dict[Annotated[str, Field(pattern=r'^[0-9]{1,10}$')], Annotated[
+        float, Field(strict=True, ge=-100, le=100, allow_inf_nan=False)]] | None = Field(default=None, max_length=1024)
+    parallel_tool_calls: bool | None = Field(default=None, strict=True)
 
     @model_validator(mode='after')
     def validate_messages(self):
         # Python's JSON decoder accepts NaN and Infinity even though JSON
         # does not. Flexible function schemas and stream options must not
         # carry those values through to a provider.
-        pending = [self.messages, self.tools, self.tool_choice, self.stream_options]
+        pending = [self.messages, self.tools, self.tool_choice, self.stream_options, self.response_format]
         while pending:
             value = pending.pop()
             if isinstance(value, float) and not math.isfinite(value):
@@ -366,6 +433,9 @@ class ChatIn(BaseModel):
         allowed_message_keys = {'role', 'content', 'name', 'tool_call_id', 'tool_calls', 'function_call', 'refusal', 'reasoning_content'}
         if self.max_tokens is not None and self.max_completion_tokens is not None:
             raise ValueError('use either max_tokens or max_completion_tokens')
+        validate_response_format(self.response_format)
+        if self.top_logprobs is not None and not self.logprobs:
+            raise ValueError('top_logprobs requires logprobs')
         # Function definitions are descriptions passed to the model. Provider
         # built-in tools (including remote MCP) can perform actions directly.
         for tool in self.tools or []:
@@ -598,7 +668,7 @@ def model_info(row: ModelRegistration):
     return {"id": row.id, "alias": row.alias, "provider": row.provider.name,
             "provider_id": row.provider_id, "upstream_model": row.upstream_model,
             "active": row.active, "operations": [cap.operation for cap in row.capabilities],
-            "verification_version": row.verification_version,
+            "verification_version": row.verification_version, "pricing_version": row.pricing_version,
             "capabilities": [{"operation": cap.operation, "api_mode": cap.api_mode, "verification_status": cap.verification_status} for cap in row.capabilities],
             "description": row.description, "embedding_dimensions": row.embedding_dimensions, "embedding_space": row.embedding_space,
             "supports_embedding_batch": row.supports_embedding_batch, "embedding_max_batch_size": row.embedding_max_batch_size,
@@ -896,7 +966,12 @@ def reset_admin_password(user_id: int, body: NewPassword, db: DB, actor: Admin):
 
 @app.post("/admin/sessions", status_code=201)
 def login(body: AdminCredentials, request: Request, db: DB):
-    rate_limit.login_attempt(db, body.username, request.client.host if request.client else "unknown")
+    marker = request.cookies.get(LOGIN_DEVICE_COOKIE)
+    device = None
+    if marker:
+        stored = db.scalar(select(AdminUser.password_hash).where(AdminUser.username == body.username))
+        device = login_device(body.username, stored or DUMMY_PASSWORD_HASH, marker)
+    rate_limit.login_attempt(db, body.username, request.client.host if request.client else "unknown", device)
     user = db.scalar(select(AdminUser).where(AdminUser.username == body.username))
     observed_hash = user.password_hash if user else DUMMY_PASSWORD_HASH
     password_valid = password_verify(body.password, observed_hash)
@@ -914,7 +989,11 @@ def login(body: AdminCredentials, request: Request, db: DB):
     db.add(session)
     observability.audit(db, "admin.login", "admin_user", user.id, actor=f"admin:{user.id}")
     commit(db)
-    return JSONResponse({"token": raw, "expires_at": expires_at.isoformat()}, status_code=201, headers={"Cache-Control": "no-store"})
+    response = JSONResponse({"token": raw, "expires_at": expires_at.isoformat()}, status_code=201, headers={"Cache-Control": "no-store"})
+    if marker := new_login_device(body.username, observed_hash):
+        response.set_cookie(LOGIN_DEVICE_COOKIE, marker, max_age=LOGIN_DEVICE_SECONDS, path="/admin/sessions",
+                            secure=request.url.scheme == "https", httponly=True, samesite="strict")
+    return response
 
 
 @app.delete("/admin/sessions/current", status_code=204)
@@ -953,26 +1032,31 @@ def provider_credential_health(db: DB, _: Admin):
 
 @app.post('/admin/providers/{provider_id}/discover')
 async def discover_provider_models(provider_id: int, db: DB, actor: Admin):
-    provider = db.get(ProviderConnection, provider_id)
-    if not provider or not provider.active:
-        raise HTTPException(404, 'Provider is not active')
-    public_catalog = provider.provider_type in providers.PUBLIC_DISCOVERY_PROVIDERS
-    if not provider.encrypted_api_key and not public_catalog:
-        raise HTTPException(400, 'provider_key_missing')
-    secret = None
-    if not public_catalog:
-        try:
-            secret = decrypt_secret(provider.encrypted_api_key)
-        except Exception:
-            raise HTTPException(503, 'provider_key_unavailable') from None
-    provider_type, base = provider.provider_type, provider.base_url
-    db.rollback()  # Do not hold a DB transaction open during the external request.
+    def prepare():
+        provider = db.get(ProviderConnection, provider_id)
+        if not provider or not provider.active:
+            raise HTTPException(404, 'Provider is not active')
+        public_catalog = provider.provider_type in providers.PUBLIC_DISCOVERY_PROVIDERS
+        if not provider.encrypted_api_key and not public_catalog:
+            raise HTTPException(400, 'provider_key_missing')
+        secret = None
+        if not public_catalog:
+            try:
+                secret = decrypt_secret(provider.encrypted_api_key)
+            except Exception:
+                raise HTTPException(503, 'provider_key_unavailable') from None
+        provider_type, base = provider.provider_type, provider.base_url
+        db.rollback()  # Do not hold a DB transaction open during the external request.
+        return provider_type, secret, base
+    provider_type, secret, base = await db_work(prepare)
     try:
         result = await providers.discover_models(provider_type, secret, base)
     except providers.DiscoveryError as exc:
         raise HTTPException(502, 'provider_' + exc.code) from None
-    observability.audit(db, 'provider.discover', 'provider', provider_id, actor=actor)
-    commit(db)
+    def record():
+        observability.audit(db, 'provider.discover', 'provider', provider_id, actor=actor)
+        commit(db)
+    await db_work(record)
     return result
 
 
@@ -1298,6 +1382,8 @@ def create_price(body: PriceIn, db: DB, actor: Admin):
         raise HTTPException(422, 'The model does not support this operation')
     if body.basis == 'question' and operation != 'decision':
         raise HTTPException(422, 'Per-question pricing requires a decision operation')
+    if operation == 'embedding' and (body.cached_input_per_million is not None or body.cache_write_per_million is not None):
+        raise HTTPException(422, 'Cache rates do not apply to embeddings')
     price = ModelPrice(**body.model_dump(exclude={'operation'}), operation=operation, pricing_version=model.pricing_version, effective_from=db.scalar(select(func.now())))
     db.add(price)
     flush(db)
@@ -1315,7 +1401,9 @@ def list_prices(db: DB, _: Admin, model_id: int | None = None):
     rows = db.scalars(query.order_by(ModelPrice.effective_from.desc(), ModelPrice.id.desc()).limit(500)).all()
     return [{"id": p.id, "model_id": p.model_id, "operation": p.operation, "effective_from": p.effective_from,
              "currency": p.currency, "basis": p.basis, "pricing_version": p.pricing_version, "input_per_million": str(p.input_per_million) if p.input_per_million is not None else None,
-             "output_per_million": str(p.output_per_million) if p.output_per_million is not None else None, "per_question": str(p.per_question) if p.per_question is not None else None} for p in rows]
+             "output_per_million": str(p.output_per_million) if p.output_per_million is not None else None, "per_question": str(p.per_question) if p.per_question is not None else None,
+             "cached_input_per_million": str(p.cached_input_per_million) if p.cached_input_per_million is not None else None,
+             "cache_write_per_million": str(p.cache_write_per_million) if p.cache_write_per_million is not None else None} for p in rows]
 
 
 def usage_query_filters(query, start: datetime | None, end: datetime | None,
@@ -1374,13 +1462,15 @@ def usage_summary(db: DB, _: Admin, start: datetime | None = None, end: datetime
     query = select(UsageRecord.operation, UsageRecord.status, UsageRecord.model_id, UsageRecord.client_key_id, UsageRecord.currency, func.count(),
         func.sum(UsageRecord.input_tokens), func.sum(UsageRecord.output_tokens),
         func.count(UsageRecord.input_tokens), func.count(UsageRecord.output_tokens),
-        func.sum(UsageRecord.question_count), func.sum(UsageRecord.estimated_cost), func.count(UsageRecord.estimated_cost))
+        func.sum(UsageRecord.question_count), func.sum(UsageRecord.estimated_cost), func.count(UsageRecord.estimated_cost),
+        func.sum(UsageRecord.cached_input_tokens), func.sum(UsageRecord.cache_write_tokens))
     query = usage_query_filters(query, start, end, model_id, key_id, operation, status)
     rows = db.execute(query.group_by(UsageRecord.operation, UsageRecord.status, UsageRecord.model_id, UsageRecord.client_key_id, UsageRecord.currency)).all()
     return [{"operation": op, "status": row_status, "model_id": row_model_id, "client_key_id": client_key_id, "requests": count, "input_tokens": inp,
              "output_tokens": out, "input_token_records": inp_count, "output_token_records": out_count,
-             "question_count": questions, "currency": currency, "estimated_cost": str(cost) if cost is not None else None, "cost_records": cost_count}
-            for op, row_status, row_model_id, client_key_id, currency, count, inp, out, inp_count, out_count, questions, cost, cost_count in rows]
+             "question_count": questions, "currency": currency, "estimated_cost": str(cost) if cost is not None else None, "cost_records": cost_count,
+             "cached_input_tokens": cached, "cache_write_tokens": written}
+            for op, row_status, row_model_id, client_key_id, currency, count, inp, out, inp_count, out_count, questions, cost, cost_count, cached, written in rows]
 
 
 @app.get("/admin/usage/requests")
@@ -1403,6 +1493,7 @@ def usage_requests(db: DB, _: Admin, limit: int = Query(default=100, ge=1, le=50
              "provider_id_snapshot": r.provider_id_snapshot, "provider_type_snapshot": r.provider_type_snapshot,
              "provider_name_snapshot": r.provider_name_snapshot, "upstream_model_snapshot": r.upstream_model_snapshot,
              "duration_ms": r.duration_ms, "input_tokens": r.input_tokens, "output_tokens": r.output_tokens,
+             "cached_input_tokens": r.cached_input_tokens, "cache_write_tokens": r.cache_write_tokens,
              "total_tokens": r.total_tokens, "question_count": r.question_count, "price_id": r.price_id, "estimated_cost": str(r.estimated_cost) if r.estimated_cost is not None else None, "currency": r.currency,
              "resolved_at": r.resolved_at, "resolution_actor": r.resolution_actor, "resolution_note": r.resolution_note} for r in rows]
 
@@ -1568,6 +1659,8 @@ async def invoke(body, operation, db, key, fn, decision_images_enabled=False):
         await observability.finish(bind, request_id, started, "error")
         if isinstance(exc, (TimeoutError, providers.litellm.Timeout)) or upstream_status in (408, 504):
             status, message = 504, "Provider request timed out"
+        elif isinstance(exc, providers.litellm.UnsupportedParamsError):
+            status, message = 400, "The provider of this model does not support a requested option"
         elif upstream_status in (400, 429, 503):
             status, message = upstream_status, "Provider rejected the request" if upstream_status == 400 else "Provider is unavailable"
         else:

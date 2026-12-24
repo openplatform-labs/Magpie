@@ -30,6 +30,21 @@ def context(monkeypatch):
 def admin():
     return {'Authorization': 'Bearer ' + 'a' * 40}
 
+def record_loop_queries(db):
+    """Collect, per SQL statement, whether it blocked the event loop thread."""
+    import asyncio
+    from sqlalchemy import event
+    on_loop = []
+    def record(*_):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            on_loop.append(False)
+        else:
+            on_loop.append(True)
+    event.listen(db, 'before_cursor_execute', record)
+    return on_loop
+
 def test_removed_sso_routes_and_legacy_sessions_are_inactive_without_deleting_data(context):
     from datetime import datetime, timedelta, timezone
     from app.maintenance import prune
@@ -393,6 +408,25 @@ def test_authenticated_admin_failures_are_audited_without_request_data(context):
     assert secret not in str(audit) and '987654' not in str(audit)
 
 
+def test_admin_failure_audits_do_not_query_on_the_event_loop(context, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+    from app import main
+    client, db = context
+    on_loop = record_loop_queries(db)
+    body = {'name':'off-loop', 'provider_type':'openai', 'api_key':'fake'}
+    assert client.post('/admin/providers', headers=admin(), json={'name':'bad'}).status_code == 422
+    assert client.delete('/admin/providers/987654/key', headers=admin()).status_code == 404
+    for error, status in ((RuntimeError('fault'), 500), (OperationalError('SELECT 1', {}, Exception('fault')), 503)):
+        def fail(_, error=error):
+            raise error
+        monkeypatch.setattr(main, 'encrypt_secret', fail)
+        assert client.post('/admin/providers', headers=admin(), json=body).status_code == status
+    targets = [item['target_id'] for item in client.get('/admin/audit', headers=admin()).json()]
+    assert targets == ['POST /admin/providers 503', 'POST /admin/providers 500',
+                       'DELETE /admin/providers/{provider_id}/key 404', 'POST /admin/providers 422']
+    assert on_loop and not any(on_loop)
+
+
 def test_unexpected_admin_failure_rolls_back_and_audits(context, monkeypatch, caplog):
     import importlib
     main = importlib.import_module('app.main')
@@ -684,6 +718,76 @@ def test_chat_passes_reasoning_history_and_modern_token_limit(context, monkeypat
     assert client.post('/v1/chat/completions', headers=auth, json={**body, 'max_tokens':128}).status_code == 400
     assert len(calls) == 1
 
+CHAT_OPTIONS = {
+    'stop':['END', '\n\n'], 'seed':42, 'n':2, 'user':'customer-7', 'presence_penalty':0.5, 'frequency_penalty':-1,
+    'logprobs':True, 'top_logprobs':3, 'logit_bias':{'50256':-100}, 'parallel_tool_calls':False,
+    'response_format':{'type':'json_schema','json_schema':{'name':'answer','strict':True,
+                       'schema':{'type':'object','properties':{'value':{'enum':['a', None]}}}}},
+}
+
+
+def test_chat_options_reach_an_openai_compatible_provider(context, monkeypatch):
+    import json
+    import httpx2
+    from openai import AsyncOpenAI
+    client, _ = context
+    _, _, key = configure(client, ['generation'])
+    sent = []
+    def handler(request):
+        sent.append(json.loads(request.content))
+        choices = [{'index':index,'message':{'role':'assistant','content':f'answer {index}'},'finish_reason':'stop'} for index in range(2)]
+        return httpx2.Response(200, json={'id':'mock','object':'chat.completion','created':1,'model':'mock','choices':choices})
+    original = providers.completion
+    async def mock_transport(config, data):
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http:
+            config['client'] = AsyncOpenAI(api_key='fake', base_url='https://api.exaone.ai/v1', http_client=http, max_retries=0)
+            return await original(config, data)
+    monkeypatch.setattr(providers, 'completion', mock_transport)
+    body = {'model':'exaone-chat', 'messages':[{'role':'user','content':'x'}], **CHAT_OPTIONS,
+            'tools':[{'type':'function','function':{'name':'lookup'}}]}
+    response = client.post('/v1/chat/completions', headers={'Authorization':'Bearer '+key['key']}, json=body)
+    assert response.status_code == 200, response.text
+    assert {name:sent[0].get(name) for name in CHAT_OPTIONS} == CHAT_OPTIONS
+    assert [choice['message']['content'] for choice in response.json()['choices']] == ['answer 0', 'answer 1']
+
+
+@pytest.mark.parametrize(('option', 'name'), [
+    ({'stop':[]}, 'stop'), ({'stop':['a','b','c','d','e']}, 'stop'), ({'stop':''}, 'stop'), ({'n':0}, 'n'), ({'n':129}, 'n'), ({'n':True}, 'n'),
+    ({'seed':'1'}, 'seed'), ({'user':7}, 'user'), ({'presence_penalty':3}, 'presence_penalty'), ({'frequency_penalty':'1'}, 'frequency_penalty'),
+    ({'logprobs':'yes'}, 'logprobs'), ({'logprobs':True,'top_logprobs':21}, 'top_logprobs'), ({'top_logprobs':2}, None),
+    ({'logit_bias':{'word':1}}, 'logit_bias'), ({'logit_bias':{'5':101}}, 'logit_bias'), ({'parallel_tool_calls':1}, 'parallel_tool_calls'),
+    ({'response_format':'json'}, 'response_format'), ({'response_format':{}}, None), ({'response_format':{'type':'xml'}}, None),
+    ({'response_format':{'type':'json_object','extra':1}}, None), ({'response_format':{'type':'json_schema'}}, None),
+    ({'response_format':{'type':'json_schema','json_schema':{'name':'bad name','schema':{}}}}, None),
+    ({'secret_option':'sk-private-value'}, 'secret_option'),
+])
+def test_invalid_chat_options_are_named_without_echoing_values(context, monkeypatch, option, name):
+    client, _ = context
+    _, _, key = configure(client, ['generation'])
+    calls = []
+    async def fake(config, data): calls.append(data)
+    monkeypatch.setattr(providers, 'completion', fake)
+    response = client.post('/v1/chat/completions', headers={'Authorization':'Bearer '+key['key']},
+                           json={'model':'exaone-chat','messages':[{'role':'user','content':'private text'}], **option})
+    error = response.json()['error']
+    assert response.status_code == 400 and not calls
+    assert error['type'] == 'invalid_request_error' and error['code'] == 'invalid_request' and error['param'] == name
+    assert (f"'{name}'" in error['message']) if name else error['message'].startswith('Invalid request: ')
+    assert 'private' not in response.text
+
+
+def test_client_errors_name_missing_parameters_and_invalid_json(context):
+    client, _ = context
+    _, _, key = configure(client, ['generation'])
+    auth = {'Authorization':'Bearer '+key['key'], 'Content-Type':'application/json'}
+    missing = client.post('/v1/chat/completions', headers=auth, content='{"model":"exaone-chat"}').json()['error']
+    assert missing['param'] == 'messages' and missing['message'] == "Missing required parameter: 'messages'"
+    broken = client.post('/v1/chat/completions', headers=auth, content='{"model":"private').json()['error']
+    assert broken['param'] is None and broken['message'] == 'Request body is not valid JSON'
+    unsafe = client.post('/v1/chat/completions', headers=auth, content='{"<script>":1,"model":"m","messages":[{"role":"user","content":"x"}]}')
+    assert unsafe.json()['error']['message'] == 'Invalid request' and 'script' not in unsafe.text
+
+
 def test_auth_and_operation_scoping(context):
     client, _ = context
     _, _, key = configure(client, ['embedding'])
@@ -754,7 +858,7 @@ def test_jev_decisions_usage_and_atomic_audit(context, monkeypatch):
     assert calls[0]['model'] == 'typesafe/jev-latest' and calls[0]['api_key'] == 'jev-secret'
     assert calls[0]['questions'] == payload['questions']
     usage = client.get('/admin/usage', headers=admin()).json()
-    assert usage == [{'operation': 'decision', 'status': 'success', 'model_id': model['id'], 'client_key_id': key['id'], 'requests': 1, 'input_tokens': 13, 'output_tokens': None, 'input_token_records': 1, 'output_token_records': 0, 'question_count': 1, 'currency': None, 'estimated_cost': None, 'cost_records': 0}]
+    assert usage == [{'operation': 'decision', 'status': 'success', 'model_id': model['id'], 'client_key_id': key['id'], 'requests': 1, 'input_tokens': 13, 'output_tokens': None, 'input_token_records': 1, 'output_token_records': 0, 'question_count': 1, 'currency': None, 'estimated_cost': None, 'cost_records': 0, 'cached_input_tokens': None, 'cache_write_tokens': None}]
     records = client.get('/admin/usage/requests', headers=admin()).json()
     assert records[0]['request_id'] == response.headers['x-request-id']
     audit = client.get('/admin/audit', headers=admin()).json()
@@ -1263,6 +1367,194 @@ def test_admin_login_throttling(context, monkeypatch):
     assert response.status_code == 429 and 1 <= int(response.headers['retry-after']) <= 60
 
 
+def freeze_login_window(monkeypatch):
+    from datetime import datetime, timezone
+    from sqlalchemy import literal
+    from app import rate_limit
+    monkeypatch.setattr(rate_limit.func, 'current_timestamp', lambda: literal(datetime(2026, 1, 1, 12, 0, 10, tzinfo=timezone.utc)))
+
+
+@pytest.mark.parametrize('attack', ['same_proxy', 'same_account'])
+def test_failed_logins_by_others_do_not_lock_out_a_known_browser(context, monkeypatch, attack):
+    from app import main
+    freeze_login_window(monkeypatch)
+    client, _ = context
+    # The limiter is under test, not Scrypt; keep the many attempts quick.
+    monkeypatch.setattr(main, 'password_verify', lambda password, stored: password == account['password'])
+    account = {'username':'main-admin', 'password':'correct admin password'}
+    assert client.post('/admin/users', headers=admin(), json=account).status_code == 201
+    first = client.post('/admin/sessions', json=account)
+    assert first.status_code == 201
+    cookie = first.headers['set-cookie']
+    assert all(part in cookie for part in ('HttpOnly', 'SameSite=strict', 'Path=/admin/sessions')) and 'Secure' not in cookie
+    assert account['username'] not in cookie
+    known = dict(client.cookies)
+    client.cookies.clear()
+    for index in range(50):
+        username = f'attacker-{index}' if attack == 'same_proxy' else account['username']
+        client.post('/admin/sessions', json={'username':username, 'password':'not the right password'})
+    # Unknown browsers stay limited, even with the correct password.
+    assert client.post('/admin/sessions', json=account).status_code == 429
+    client.cookies.update(known)
+    assert client.post('/admin/sessions', json=account).status_code == 201
+
+
+def test_login_device_marker_is_bound_limited_and_not_a_credential(context, monkeypatch):
+    from app import main, security
+    freeze_login_window(monkeypatch)
+    client, engine = context
+    monkeypatch.setattr(main, 'password_verify', lambda password, stored: password == 'correct admin password')
+    assert client.post('/admin/users', headers=admin(), json={'username':'main-admin','password':'correct admin password'}).status_code == 201
+    with Session(engine) as db:
+        stored = db.scalar(main.select(main.AdminUser.password_hash))
+    marker = security.new_login_device('main-admin', stored)
+    assert security.login_device('main-admin', stored, marker) == marker.split('.')[0]
+    body, signature = marker.rsplit('.', 1)
+    device, expires = body.split('.')
+    for value in (None, '', 'x', body, f'{device}.{int(expires) + 1}.{signature}', f'{body}.{"0" * 64}', marker + '\n'):
+        assert security.login_device('main-admin', stored, value) is None
+    assert security.login_device('other-admin', stored, marker) is None
+    assert security.login_device('main-admin', security.password_hash('another admin password'), marker) is None
+    with monkeypatch.context() as later:
+        later.setattr(security.time, 'time', lambda: int(expires) + 1)
+        assert security.login_device('main-admin', stored, marker) is None
+    headers = {'Cookie': f'{security.LOGIN_DEVICE_COOKIE}={marker}'}
+    wrong = {'username':'main-admin', 'password':'not the right password'}
+    assert [client.post('/admin/sessions', headers=headers, json=wrong).status_code for _ in range(11)] == [401] * 10 + [429]
+    monkeypatch.setenv('MAGPIE_ENCRYPTION_KEY', '')
+    assert security.new_login_device('main-admin', stored) is None and security.login_device('main-admin', stored, marker) is None
+
+
+def test_login_device_markers_share_a_limit_and_end_with_the_password(context, monkeypatch):
+    freeze_login_window(monkeypatch)
+    client, _ = context
+    account = {'username':'main-admin', 'password':'correct admin password'}
+    assert client.post('/admin/users', headers=admin(), json=account).status_code == 201
+    markers = []
+    for _ in range(4):
+        client.cookies.clear()
+        session = client.post('/admin/sessions', json=account)
+        markers.append(session.headers['set-cookie'].split(';')[0])
+    client.cookies.clear()
+    from app import main
+    monkeypatch.setattr(main, 'password_verify', lambda password, stored: False)
+    def attempts(cookies):
+        return [client.post('/admin/sessions', headers={'Cookie':cookie}, json={**account, 'password':'not the right password'}).status_code
+                for cookie in cookies for _ in range(10)]
+    # Collecting markers does not multiply the number of guesses.
+    assert attempts(markers) == [401] * 30 + [429] * 10
+    headers = {'Authorization':'Bearer ' + session.json()['token']}
+    assert client.put('/admin/users/1/password', headers=headers, json={'password':'replaced admin password'}).status_code == 200
+    # After a password change the old markers count as unknown browsers; four of ten attempts were used above.
+    assert attempts(markers) == [401] * 6 + [429] * 34
+
+
+def test_forged_addresses_cannot_bypass_every_login_limit(context, monkeypatch):
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+    from app import main
+    freeze_login_window(monkeypatch)
+    monkeypatch.setattr(main, 'password_verify', lambda password, stored: False)
+    local = TestClient(ProxyHeadersMiddleware(app, trusted_hosts='172.16.0.0/12'), client=('172.20.0.1', 1))
+    codes = [local.post('/admin/sessions', headers={'X-Forwarded-For':f'192.0.2.{index % 250}'},
+                        json={'username':f'user-{index}', 'password':'not the right password'}).status_code for index in range(305)]
+    assert codes == [401] * 300 + [429] * 5
+
+
+def test_login_limit_uses_the_client_address_from_a_trusted_proxy_only(context, monkeypatch):
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+    from app import main
+    freeze_login_window(monkeypatch)
+    monkeypatch.setattr(main, 'password_verify', lambda password, stored: False)
+    proxied = ProxyHeadersMiddleware(app, trusted_hosts='172.16.0.0/12')
+    def attempt(client, index, address):
+        return client.post('/admin/sessions', headers={'X-Forwarded-For':address},
+                           json={'username':f'user-{index}', 'password':'not the right password'}).status_code
+    nginx, direct = TestClient(proxied, client=('172.20.0.5', 1)), TestClient(proxied, client=('198.51.100.9', 1))
+    assert [attempt(nginx, index, '203.0.113.7') for index in range(51)] == [401] * 50 + [429]
+    assert attempt(nginx, 60, '203.0.113.8') == 401
+    # A client that is not a trusted proxy cannot choose its own address.
+    assert [attempt(direct, 100 + index, f'192.0.2.{index}') for index in range(51)] == [401] * 50 + [429]
+
+
+@pytest.mark.parametrize(('raw', 'rates', 'expected', 'cost'), [
+    # Without a cache rate, cached input is an upper bound at the input rate.
+    ({'prompt_tokens':100,'completion_tokens':10,'total_tokens':110,'prompt_tokens_details':{'cached_tokens':60}}, {}, (100, 60, None, 10), '0.00012'),
+    ({'prompt_tokens':100,'completion_tokens':10,'total_tokens':110,'prompt_tokens_details':{'cached_tokens':60}},
+     {'cached_input_per_million':'0.1'}, (100, 60, None, 10), '0.000066'),
+    ({'prompt_tokens':100,'completion_tokens':10,'total_tokens':110,'prompt_tokens_details':{'cached_tokens':0}}, {}, (100, 0, None, 10), '0.00012'),
+    # Cache writes can cost more than input, so they need a registered rate.
+    ({'prompt_tokens':100,'completion_tokens':10,'prompt_tokens_details':{'cached_tokens':60,'cache_write_tokens':30}},
+     {'cached_input_per_million':'0.1'}, (100, 60, 30, 10), None),
+    ({'prompt_tokens':100,'completion_tokens':10,'prompt_tokens_details':{'cached_tokens':60,'cache_write_tokens':30}},
+     {'cached_input_per_million':'0.1','cache_write_per_million':'1.25'}, (100, 60, 30, 10), '0.0000735'),
+    # Inconsistent cache counts make the record unknown instead of guessing.
+    ({'prompt_tokens':100,'completion_tokens':10,'prompt_tokens_details':{'cached_tokens':101}}, {}, (None, None, None, None), None),
+    ({'prompt_tokens':100,'completion_tokens':10,'prompt_tokens_details':{'cached_tokens':True}}, {}, (None, None, None, None), None),
+])
+def test_cached_input_is_recorded_and_priced(context, monkeypatch, raw, rates, expected, cost):
+    from decimal import Decimal
+    client, _ = context
+    _, model_id, key = configure(client, ['generation'])
+    price = {'model_id':model_id, 'currency':'USD', 'basis':'tokens', 'input_per_million':'1', 'output_per_million':'2', **rates}
+    assert client.post('/admin/prices', headers=admin(), json=price).status_code == 201
+    listed = client.get('/admin/prices', headers=admin()).json()[0]
+    # The admin UI compares both versions to show which price applies.
+    model = next(item for item in client.get('/admin/models', headers=admin()).json() if item['id'] == model_id)
+    assert listed['pricing_version'] == model['pricing_version']
+    for name in ('cached_input_per_million', 'cache_write_per_million'):
+        assert (listed[name] and Decimal(listed[name])) == (Decimal(rates[name]) if name in rates else None)
+    class Result(dict):
+        _hidden_params = {'magpie_reported_usage':raw}
+    async def completion(config, data):
+        return Result(choices=[{'index':0,'message':{'role':'assistant','content':'ok'},'finish_reason':'stop'}])
+    monkeypatch.setattr(providers, 'completion', completion)
+    assert client.post('/v1/chat/completions', headers={'Authorization':'Bearer '+key['key']},
+                       json={'model':'exaone-chat','messages':[{'role':'user','content':'x'}]}).status_code == 200
+    row = client.get('/admin/usage/requests', headers=admin()).json()[0]
+    assert (row['input_tokens'], row['cached_input_tokens'], row['cache_write_tokens'], row['output_tokens']) == expected
+    assert (row['estimated_cost'] and Decimal(row['estimated_cost'])) == (Decimal(cost) if cost else None)
+    summary = client.get('/admin/usage', headers=admin()).json()[0]
+    assert (summary['cached_input_tokens'], summary['cache_write_tokens']) == (row['cached_input_tokens'], row['cache_write_tokens'])
+
+
+def test_cache_rates_are_limited_to_token_prices_that_can_use_them(context):
+    client, _ = context
+    _, model_id, _ = configure(client, ['embedding'])
+    tokens = {'model_id':model_id, 'currency':'USD', 'basis':'tokens', 'input_per_million':'1', 'output_per_million':'0'}
+    for extra in ({'cached_input_per_million':'0.1'}, {'cache_write_per_million':'1'}, {'cached_input_per_million':'-1'}):
+        assert client.post('/admin/prices', headers=admin(), json={**tokens, **extra}).status_code == 422
+    question = {'model_id':model_id, 'currency':'USD', 'basis':'question', 'per_question':'1', 'cached_input_per_million':'0.1'}
+    assert client.post('/admin/prices', headers=admin(), json=question).status_code == 422
+    assert client.get('/admin/prices', headers=admin()).json() == []
+
+
+@pytest.mark.parametrize(('usage', 'expected'), [
+    # OpenAI includes reasoning in the output; xAI reports it next to the output.
+    ({'prompt_tokens':7,'completion_tokens':5,'total_tokens':12,'completion_tokens_details':{'reasoning_tokens':2}},
+     {'prompt_tokens':7,'completion_tokens':5,'total_tokens':12,'completion_tokens_details':{'reasoning_tokens':2}}),
+    ({'prompt_tokens':7,'completion_tokens':3,'total_tokens':12,'completion_tokens_details':{'reasoning_tokens':2}},
+     {'prompt_tokens':7,'completion_tokens':5,'total_tokens':12,'completion_tokens_details':{'reasoning_tokens':2}}),
+    ({'prompt_tokens':7,'completion_tokens':3,'total_tokens':20,'completion_tokens_details':{'reasoning_tokens':2}}, {'prompt_tokens':7}),
+    ({'prompt_tokens':7,'completion_tokens':3,'completion_tokens_details':{'reasoning_tokens':2}},
+     {'prompt_tokens':7,'completion_tokens':3,'completion_tokens_details':{'reasoning_tokens':2}}),
+    ({'prompt_tokens':7,'completion_tokens':3,'completion_tokens_details':{'reasoning_tokens':4}}, {'prompt_tokens':7}),
+    ({'prompt_tokens':7,'completion_tokens':3,'total_tokens':10,'completion_tokens_details':{'reasoning_tokens':True}}, {'prompt_tokens':7}),
+    # DeepSeek and Moonshot name cache hits differently. Null means not reported.
+    ({'prompt_tokens':7,'completion_tokens':3,'total_tokens':10,'prompt_cache_hit_tokens':4,'prompt_cache_miss_tokens':3},
+     {'prompt_tokens':7,'completion_tokens':3,'total_tokens':10,'prompt_tokens_details':{'cached_tokens':4}}),
+    ({'prompt_tokens':7,'completion_tokens':3,'total_tokens':10,'cached_tokens':4},
+     {'prompt_tokens':7,'completion_tokens':3,'total_tokens':10,'prompt_tokens_details':{'cached_tokens':4}}),
+    ({'prompt_tokens':7,'completion_tokens':3,'total_tokens':10,'cache_creation_input_tokens':4},
+     {'prompt_tokens':7,'completion_tokens':3,'total_tokens':10,'prompt_tokens_details':{'cached_tokens':0,'cache_write_tokens':4}}),
+    ({'prompt_tokens':7,'completion_tokens':3,'total_tokens':10,'prompt_tokens_details':{'cached_tokens':None},'completion_tokens_details':None},
+     {'prompt_tokens':7,'completion_tokens':3,'total_tokens':10}),
+    ({'prompt_tokens':7,'completion_tokens':3,'total_tokens':10,'prompt_tokens_details':{'cached_tokens':8}}, {'completion_tokens':3}),
+    ({'prompt_tokens':-7,'completion_tokens':3}, None),
+])
+def test_openai_style_usage_keeps_cache_and_reasoning_tokens(usage, expected):
+    assert providers.reported_token_counts(usage) == expected
+
+
 def test_cost_uses_registered_price_and_preserves_unknown_usage(context, monkeypatch):
     from decimal import Decimal
     client, _ = context
@@ -1711,6 +2003,12 @@ def test_typesafe_reported_zero_is_conservatively_unknown():
     ({'input_tokens':5,'output_tokens':2,'cached_tokens':1}, {'output_tokens':2}),
     ({'input_tokens':5,'output_tokens':2,'output_tokens_details':{'reasoning_tokens':1}}, {'input_tokens':5}),
     ({'input_tokens':-1,'output_tokens':2147483648}, None),
+    ({'input_tokens':5,'output_tokens':2,'total_tokens':7,'input_tokens_details':{'cached_tokens':1},'output_tokens_details':{'reasoning_tokens':1}},
+     {'input_tokens':5,'output_tokens':2,'total_tokens':7,'input_tokens_details':{'cached_tokens':1},'output_tokens_details':{'reasoning_tokens':1}}),
+    ({'input_tokens':5,'output_tokens':2,'total_tokens':8,'output_tokens_details':{'reasoning_tokens':1}},
+     {'input_tokens':5,'output_tokens':3,'total_tokens':8,'output_tokens_details':{'reasoning_tokens':1}}),
+    ({'input_tokens':5,'output_tokens':2,'total_tokens':9,'output_tokens_details':{'reasoning_tokens':1}}, {'input_tokens':5}),
+    ({'input_tokens':5,'output_tokens':2,'total_tokens':7,'cache_read_input_tokens':1}, {'output_tokens':2}),
 ])
 def test_decision_raw_usage_validation(usage, expected):
     assert providers.reported_decision_counts(usage) == expected
@@ -3004,6 +3302,18 @@ def test_provider_discovery_uses_bounded_mock_transport(context, monkeypatch, ki
     assert len(seen) == 1 and 'synthetic-secret' not in result.text
     assert any(row['action'] == 'provider.discover' for row in client.get('/admin/audit', headers=admin()).json())
     assert client.post(f'/admin/providers/{provider_id}/discover').status_code == 401
+
+
+def test_provider_discovery_does_not_query_on_the_event_loop(context, monkeypatch):
+    client, db = context
+    provider = client.post('/admin/providers', headers=admin(), json={'name':'off-loop', 'provider_type':'exaone', 'api_key':'fake'}).json()['id']
+    async def discover(*_):
+        return {'models': [], 'partial': False}
+    monkeypatch.setattr(providers, 'discover_models', discover)
+    on_loop = record_loop_queries(db)
+    assert client.post(f'/admin/providers/{provider}/discover', headers=admin()).status_code == 200
+    assert client.get('/admin/audit', headers=admin()).json()[0]['action'] == 'provider.discover'
+    assert on_loop and not any(on_loop)
 
 
 def test_provider_discovery_handles_missing_key_and_sanitizes_failures(context, monkeypatch):

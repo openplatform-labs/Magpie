@@ -263,7 +263,8 @@ async def completion(config: dict, data: dict):
     config = dict(config)
     reported_usage = None
     reported_error = False
-    if config['model'].startswith('openai/') and not data.get('stream'):
+    adapter = config['model'].split('/', 1)[0]
+    if not data.get('stream'):
         def capture_usage(details):
             nonlocal reported_usage, reported_error
             if not isinstance(details, dict) or details.get('log_event_type') != 'post_api_call':
@@ -272,13 +273,22 @@ async def completion(config: dict, data: dict):
             try:
                 response = details.get('original_response')
                 response = json.loads(response) if isinstance(response, str) else response
-                if isinstance(response, dict) and response.get('error') is not None:
+                if not isinstance(response, dict):
+                    return
+                if adapter == 'openai' and response.get('error') is not None:
                     reported_error = True
-                usage = response.get('usage') if isinstance(response, dict) else None
-                reported_usage = reported_token_counts(usage)
+                if adapter == 'gemini':
+                    reported_usage = gemini_reported_usage(response.get('usageMetadata'))
+                elif adapter == 'anthropic':
+                    reported_usage = anthropic_reported_usage(response.get('usage'))
+                else:
+                    reported_usage = reported_token_counts(response.get('usage'))
             except (TypeError, ValueError):
                 pass  # Missing or changed LiteLLM internals fall back to conservative accounting.
         config['logger_fn'] = capture_usage
+    if adapter == 'openai' and 'user' in data:
+        # LiteLLM silently drops this option for model names it does not know.
+        config['allowed_openai_params'] = ['user']
     result = await litellm.acompletion(**config, **data)
     if reported_error:
         raise ProviderStatusError(502)
@@ -310,14 +320,95 @@ async def completion(config: dict, data: dict):
     return result
 
 
+MAX_TOKEN_COUNT = 2147483647
+
+
+def token_count(value):
+    return value if type(value) is int and 0 <= value <= MAX_TOKEN_COUNT else None
+
+
+def first_count(*values):
+    """Return the first reported value; None means that no source reported one."""
+    return next((value for value in values if value is not None), None)
+
+
+def resolve_output_tokens(prompt, output, reasoning, total):
+    """Return output including reasoning, or None if the total contradicts it.
+
+    Reasoning is billed as output. OpenAI-style counts already include it, while
+    others (xAI, Gemini) report it separately. Only the total tells them apart.
+    """
+    if not reasoning:
+        return output
+    if prompt is None or total is None:
+        return output if output is not None and total is None and reasoning <= output else None
+    base = output or 0
+    if total == prompt + base and reasoning <= base:
+        return base
+    return base + reasoning if total == prompt + base + reasoning else None
+
+
 def reported_token_counts(usage):
-    """Keep only explicit, valid standard token counts from a provider event."""
+    """Keep only explicit, valid token counts from an OpenAI-style provider event."""
     if not isinstance(usage, dict):
         return None
     counts = {name: usage[name] for name in ('prompt_tokens', 'completion_tokens', 'total_tokens') if name in usage}
-    if counts and all(type(value) is int and 0 <= value <= 2147483647 for value in counts.values()):
-        return counts
-    return None
+    if not counts or any(token_count(value) is None for value in counts.values()):
+        return None
+    details = usage.get('prompt_tokens_details')
+    details = details if isinstance(details, dict) else {}
+    # DeepSeek and Moonshot report cache hits outside the standard details.
+    cached = first_count(details.get('cached_tokens'), usage.get('prompt_cache_hit_tokens'), usage.get('cached_tokens'))
+    written = first_count(details.get('cache_write_tokens'), details.get('cache_creation_tokens'), usage.get('cache_creation_input_tokens'))
+    apply_cache_details(counts, cached, written)
+    output_details = usage.get('completion_tokens_details')
+    output_details = output_details if isinstance(output_details, dict) else {}
+    reasoning = first_count(output_details.get('reasoning_tokens'), usage.get('reasoning_tokens'))
+    if reasoning is not None:
+        output = None
+        if token_count(reasoning) is not None:
+            output = resolve_output_tokens(counts.get('prompt_tokens'), counts.get('completion_tokens'),
+                                           reasoning, counts.get('total_tokens'))
+        counts.pop('completion_tokens', None)
+        if output is None:
+            counts.pop('total_tokens', None)
+        else:
+            counts['completion_tokens'] = output
+            counts['completion_tokens_details'] = {'reasoning_tokens': reasoning}
+    return counts or None
+
+
+def apply_cache_details(counts, cached, written):
+    """Attach cache counts, which are part of the prompt count, if consistent."""
+    if cached is None and written is None:
+        return
+    cached, written = (0 if value is None else token_count(value) for value in (cached, written))
+    if 'prompt_tokens' not in counts:
+        return
+    if cached is None or written is None or cached + written > counts['prompt_tokens']:
+        counts.pop('prompt_tokens')
+        counts.pop('total_tokens', None)
+        return
+    counts['prompt_tokens_details'] = {'cached_tokens': cached, **({'cache_write_tokens': written} if written else {})}
+
+
+def anthropic_reported_usage(usage):
+    """Anthropic reports uncached, cache-read and cache-write input separately."""
+    if not isinstance(usage, dict):
+        return None
+    counts = {}
+    if 'input_tokens' in usage:
+        parts = [usage['input_tokens'], first_count(usage.get('cache_read_input_tokens'), 0),
+                 first_count(usage.get('cache_creation_input_tokens'), 0)]
+        if all(token_count(value) is not None for value in parts) and sum(parts) <= MAX_TOKEN_COUNT:
+            counts['prompt_tokens'] = sum(parts)
+            if any(usage.get(name) is not None for name in ('cache_read_input_tokens', 'cache_creation_input_tokens')):
+                apply_cache_details(counts, parts[1], parts[2])
+    if token_count(usage.get('output_tokens')) is not None:
+        counts['completion_tokens'] = usage['output_tokens']
+    if 'prompt_tokens' in counts and 'completion_tokens' in counts:
+        counts['total_tokens'] = counts['prompt_tokens'] + counts['completion_tokens']
+    return counts or None
 
 
 def gemini_reported_usage(metadata):
@@ -326,15 +417,22 @@ def gemini_reported_usage(metadata):
         return None
     fields = ('promptTokenCount', 'candidatesTokenCount', 'totalTokenCount',
               'cachedContentTokenCount', 'toolUsePromptTokenCount', 'thoughtsTokenCount')
-    if any(type(metadata[name]) is not int or not 0 <= metadata[name] <= 2147483647
-           for name in fields if name in metadata):
+    if any(token_count(metadata[name]) is None for name in fields if name in metadata):
         return None
     counts = {}
-    if 'promptTokenCount' in metadata and not metadata.get('cachedContentTokenCount', 0) and not metadata.get('toolUsePromptTokenCount', 0):
+    # The prompt count already includes cached content, but not tool-use input.
+    if 'promptTokenCount' in metadata and not metadata.get('toolUsePromptTokenCount', 0):
         counts['prompt_tokens'] = metadata['promptTokenCount']
-    if 'candidatesTokenCount' in metadata and not metadata.get('thoughtsTokenCount', 0):
-        counts['completion_tokens'] = metadata['candidatesTokenCount']
-    if len(counts) == 2 and 'totalTokenCount' in metadata:
+        apply_cache_details(counts, metadata.get('cachedContentTokenCount'), None)
+    thoughts = metadata.get('thoughtsTokenCount', 0)
+    output = metadata.get('candidatesTokenCount')
+    if thoughts:
+        output = resolve_output_tokens(metadata.get('promptTokenCount'), output, thoughts, metadata.get('totalTokenCount', 0))
+    if output is not None:
+        counts['completion_tokens'] = output
+        if thoughts:
+            counts['completion_tokens_details'] = {'reasoning_tokens': thoughts}
+    if 'prompt_tokens' in counts and 'completion_tokens' in counts and 'totalTokenCount' in metadata:
         counts['total_tokens'] = metadata['totalTokenCount']
     return counts or None
 
@@ -492,13 +590,15 @@ class NativeSSEUsageStream:
 
 class AnthropicStreamProvenance:
     """Observe native token counts and the message-stop terminal event."""
+    INPUT_FIELDS = ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')
+
     def __init__(self, stream):
         self.stream = stream
         self.magpie_usage_tracking = True
         self.magpie_reported_usage = None
         self._native_stop = False
         self._observed_source = None
-        self._input_ambiguous = False
+        self._usage = {}
         inner = getattr(stream, 'completion_stream', None)
         source = getattr(inner, 'streaming_response', None)
         if source is None or not hasattr(source, '__aiter__'):
@@ -533,33 +633,16 @@ class AnthropicStreamProvenance:
         if event.get('type') == 'message_start':
             message = event.get('message')
             usage = message.get('usage') if isinstance(message, dict) else None
-            self.magpie_reported_usage = None
-            self._input_ambiguous = False
-            if isinstance(usage, dict):
-                counts = reported_token_counts({'prompt_tokens': usage.get('input_tokens')})
-                cache = [usage.get('cache_read_input_tokens', 0), usage.get('cache_creation_input_tokens', 0)]
-                self._input_ambiguous = not all(type(v) is int and v == 0 for v in cache)
-                if counts and not self._input_ambiguous:
-                    self.magpie_reported_usage = counts
+            # The output count in message_start is only a placeholder.
+            self._usage = {name: usage[name] for name in self.INPUT_FIELDS if name in usage} if isinstance(usage, dict) else {}
         elif event.get('type') == 'message_delta':
             usage = event.get('usage')
-            existing = dict(self.magpie_reported_usage or {})
             if isinstance(usage, dict):
-                if 'input_tokens' in usage:
-                    existing.pop('prompt_tokens', None)
-                    counts = reported_token_counts({'prompt_tokens': usage['input_tokens']})
-                    if counts and not self._input_ambiguous:
-                        existing.update(counts)
-                if any(type(usage[name]) is not int or usage[name] != 0
-                       for name in ('cache_read_input_tokens', 'cache_creation_input_tokens') if name in usage):
-                    self._input_ambiguous = True
-                    existing.pop('prompt_tokens', None)
-                if 'output_tokens' in usage:
-                    existing.pop('completion_tokens', None)
-                    counts = reported_token_counts({'completion_tokens': usage['output_tokens']})
-                    if counts:
-                        existing.update(counts)
-            self.magpie_reported_usage = existing or None
+                # Counts are cumulative: a later event replaces an earlier one.
+                self._usage.update({name: usage[name] for name in (*self.INPUT_FIELDS, 'output_tokens') if name in usage})
+        else:
+            return
+        self.magpie_reported_usage = anthropic_reported_usage(self._usage)
 
     def __aiter__(self):
         return self
@@ -712,21 +795,42 @@ class DecisionConfigObserver:
 def reported_decision_counts(usage):
     if not isinstance(usage, dict):
         return None
-    counts = {}
-    for name, detail_name, extras, top_level in (
-        ('input_tokens', 'input_tokens_details', ('cached_tokens', 'cache_write_tokens'),
-         ('cached_tokens', 'cache_write_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')),
+    counts, extras = {}, {}
+    for name, detail_name, names, top_level in (
+        ('input_tokens', 'input_tokens_details', ('cached_tokens', 'cache_write_tokens'), ('cached_tokens', 'cache_write_tokens')),
         ('output_tokens', 'output_tokens_details', ('reasoning_tokens',), ('reasoning_tokens',)),
     ):
-        value = usage.get(name)
-        detail = usage.get(detail_name, {})
-        if (type(value) is int and 0 <= value <= 2147483647 and isinstance(detail, dict)
-                and all(type(detail.get(key, 0)) is int and detail.get(key, 0) == 0 for key in extras)
-                and all(type(usage.get(key, 0)) is int and usage.get(key, 0) == 0 for key in top_level)):
-            counts[name] = value
-    total = usage.get('total_tokens')
-    if (len(counts) == 2 and type(total) is int and 0 <= total <= 2147483647
-            and total == sum(counts.values())):
+        value, detail = usage.get(name), usage.get(detail_name)
+        detail = {} if detail is None else detail
+        if token_count(value) is None or not isinstance(detail, dict):
+            continue
+        reported = {key: first_count(detail.get(key), usage.get(key) if key in top_level else None, 0) for key in names}
+        if any(token_count(item) is None for item in reported.values()):
+            continue
+        counts[name] = value
+        if any(reported.values()):
+            extras[name] = (detail_name, reported)
+    # These names mean that cached input is not part of input_tokens.
+    if any(usage.get(key) is not None and token_count(usage[key]) != 0
+           for key in ('cache_read_input_tokens', 'cache_creation_input_tokens')):
+        counts.pop('input_tokens', None)
+    total = token_count(usage.get('total_tokens'))
+    both = 'input_tokens' in counts and 'output_tokens' in counts
+    if both and 'output_tokens' in extras and total is not None:
+        output = resolve_output_tokens(counts['input_tokens'], counts['output_tokens'],
+                                       extras['output_tokens'][1]['reasoning_tokens'], total)
+        if output is not None:
+            counts['output_tokens'] = output
+    confirmed = both and total == counts['input_tokens'] + counts['output_tokens']
+    for name, (detail_name, reported) in extras.items():
+        if name not in counts:
+            continue
+        if confirmed and sum(reported.values()) <= counts[name]:
+            counts[detail_name] = {key: item for key, item in reported.items() if item}
+        else:
+            del counts[name]
+            confirmed = False
+    if confirmed:
         counts['total_tokens'] = total
     return counts or None
 
@@ -940,6 +1044,18 @@ def normalize_generation_usage(data: dict, provider_type: str) -> None:
         data.pop('usage', None)
 
 
+def cache_token_counts(usage: dict):
+    """Return (cached, written) input tokens, or None if they are not valid."""
+    details = first_count(usage.get('prompt_tokens_details'), usage.get('input_tokens_details'), {})
+    details = details if isinstance(details, dict) else {}
+    cached = first_count(details.get('cached_tokens'), usage.get('cache_read_input_tokens'))
+    written = first_count(details.get('cache_write_tokens'), details.get('cache_creation_tokens'),
+                          usage.get('cache_creation_input_tokens'))
+    if any(value is not None and token_count(value) is None for value in (cached, written)):
+        return None
+    return cached, written
+
+
 def apply_generation_usage(data: dict, result, provider_type: str) -> None:
     """Prefer explicitly reported provider counts when available."""
     hidden = getattr(result, '_hidden_params', None)
@@ -950,7 +1066,9 @@ def apply_generation_usage(data: dict, result, provider_type: str) -> None:
         for name in ('prompt_tokens', 'input_tokens', 'completion_tokens', 'output_tokens', 'total_tokens'):
             usage.pop(name, None)
         if provider_type in ('gemini', 'anthropic'):
-            for name in ('prompt_tokens_details', 'input_tokens_details', 'completion_tokens_details', 'output_tokens_details'):
+            # The adapter fills these in even if the provider did not report them.
+            for name in ('prompt_tokens_details', 'input_tokens_details', 'completion_tokens_details', 'output_tokens_details',
+                         'cache_read_input_tokens', 'cache_creation_input_tokens'):
                 usage.pop(name, None)
         if 'prompt_tokens' not in counts:
             usage.pop('prompt_tokens_details', None)

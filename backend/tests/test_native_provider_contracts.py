@@ -31,8 +31,14 @@ def test_native_usage_with_ambiguous_components_is_not_billable(provider, usage,
 @pytest.mark.parametrize(('metadata', 'expected'), [
     ({'promptTokenCount':0,'candidatesTokenCount':0,'totalTokenCount':0}, {'prompt_tokens':0,'completion_tokens':0,'total_tokens':0}),
     ({'promptTokenCount':7,'totalTokenCount':7}, {'prompt_tokens':7}),
-    ({'promptTokenCount':7,'candidatesTokenCount':3,'thoughtsTokenCount':2,'totalTokenCount':12}, {'prompt_tokens':7}),
-    ({'promptTokenCount':7,'candidatesTokenCount':3,'cachedContentTokenCount':4,'totalTokenCount':10}, {'completion_tokens':3}),
+    ({'promptTokenCount':7,'candidatesTokenCount':3,'thoughtsTokenCount':2,'totalTokenCount':12},
+     {'prompt_tokens':7,'completion_tokens':5,'total_tokens':12,'completion_tokens_details':{'reasoning_tokens':2}}),
+    ({'promptTokenCount':7,'candidatesTokenCount':3,'thoughtsTokenCount':2,'totalTokenCount':20}, {'prompt_tokens':7}),
+    ({'promptTokenCount':7,'candidatesTokenCount':3,'thoughtsTokenCount':2}, {'prompt_tokens':7}),
+    ({'promptTokenCount':7,'candidatesTokenCount':3,'toolUsePromptTokenCount':4,'totalTokenCount':14}, {'completion_tokens':3}),
+    ({'promptTokenCount':7,'candidatesTokenCount':3,'cachedContentTokenCount':4,'totalTokenCount':10},
+     {'prompt_tokens':7,'completion_tokens':3,'total_tokens':10,'prompt_tokens_details':{'cached_tokens':4}}),
+    ({'promptTokenCount':7,'candidatesTokenCount':3,'cachedContentTokenCount':8,'totalTokenCount':10}, {'completion_tokens':3}),
     ({'promptTokenCount':True,'candidatesTokenCount':3}, None),
     (None, None),
 ])
@@ -47,15 +53,20 @@ def test_anthropic_native_stream_usage_provenance():
     event({'type':'message_start','message':{'usage':{'input_tokens':7,'output_tokens':0}}})
     assert stream.magpie_reported_usage == {'prompt_tokens':7}
     event({'type':'message_delta','usage':{'output_tokens':0}})
-    assert stream.magpie_reported_usage == {'prompt_tokens':7,'completion_tokens':0}
+    assert stream.magpie_reported_usage == {'prompt_tokens':7,'completion_tokens':0,'total_tokens':7}
     event({'type':'message_delta','usage':{}})
-    assert stream.magpie_reported_usage == {'prompt_tokens':7,'completion_tokens':0}
+    assert stream.magpie_reported_usage == {'prompt_tokens':7,'completion_tokens':0,'total_tokens':7}
     event({'type':'message_delta','usage':{'input_tokens':9,'output_tokens':3}})
-    assert stream.magpie_reported_usage == {'prompt_tokens':9,'completion_tokens':3}
+    assert stream.magpie_reported_usage == {'prompt_tokens':9,'completion_tokens':3,'total_tokens':12}
     event({'type':'message_start','message':{'usage':{'input_tokens':7,'cache_read_input_tokens':3}}})
     event({'type':'message_delta','usage':{'input_tokens':7,'output_tokens':3}})
-    assert stream.magpie_reported_usage == {'completion_tokens':3}
+    # Anthropic counts cached input outside input_tokens; earlier fields stay valid.
+    assert stream.magpie_reported_usage == {'prompt_tokens':10,'completion_tokens':3,'total_tokens':13,'prompt_tokens_details':{'cached_tokens':3}}
     event({'type':'message_delta','usage':{'output_tokens':True}})
+    assert stream.magpie_reported_usage == {'prompt_tokens':10,'prompt_tokens_details':{'cached_tokens':3}}
+    event({'type':'message_start','message':{'usage':{'input_tokens':7,'cache_read_input_tokens':'3'}}})
+    assert stream.magpie_reported_usage is None
+    event({'type':'message_start','message':{'usage':{'cache_read_input_tokens':3}}})
     assert stream.magpie_reported_usage is None
 
 
@@ -74,6 +85,13 @@ def test_anthropic_native_stream_usage_provenance():
     ('anthropic', 'claude-sonnet-4-5', 'generation', {
         'id':'msg_cache_usage', 'type':'message', 'role':'assistant', 'model':'claude-sonnet-4-5',
         'content':[{'type':'text','text':'mock answer'}], 'stop_reason':'end_turn', 'usage':{'cache_read_input_tokens':7,'output_tokens':3}}),
+    ('anthropic', 'claude-sonnet-4-5', 'generation', {
+        'id':'msg_cached', 'type':'message', 'role':'assistant', 'model':'claude-sonnet-4-5',
+        'content':[{'type':'text','text':'mock answer'}], 'stop_reason':'end_turn',
+        'usage':{'input_tokens':2,'cache_read_input_tokens':5,'cache_creation_input_tokens':None,'output_tokens':3}}),
+    ('anthropic', 'claude-sonnet-4-5', 'generation', {
+        'id':'msg_zero', 'type':'message', 'role':'assistant', 'model':'claude-sonnet-4-5',
+        'content':[{'type':'text','text':'mock answer'}], 'stop_reason':'end_turn', 'usage':{'input_tokens':7,'output_tokens':0}}),
     ('gemini', 'gemini-2.5-flash', 'generation', {
         'candidates':[{'content':{'role':'model','parts':[{'text':'mock answer'}]},'finishReason':'STOP','index':0}],
         'usageMetadata':{'promptTokenCount':7,'candidatesTokenCount':3,'totalTokenCount':10},
@@ -84,6 +102,10 @@ def test_anthropic_native_stream_usage_provenance():
     ('gemini', 'gemini-2.5-flash', 'generation', {
         'candidates':[{'content':{'role':'model','parts':[{'text':'mock answer'}]},'finishReason':'STOP','index':0}],
         'usageMetadata':{'promptTokenCount':7,'thoughtsTokenCount':3,'totalTokenCount':10}, 'modelVersion':'gemini-2.5-flash'}),
+    ('gemini', 'gemini-2.5-flash', 'generation', {
+        'candidates':[{'content':{'role':'model','parts':[{'text':'mock answer'}]},'finishReason':'STOP','index':0}],
+        'usageMetadata':{'promptTokenCount':7,'cachedContentTokenCount':4,'candidatesTokenCount':1,'thoughtsTokenCount':2,'totalTokenCount':10},
+        'modelVersion':'gemini-2.5-flash'}),
     ('gemini', 'gemini-embedding-001', 'embedding', {'embeddings':[{'values':[0.1,0.2]}]}),
 ])
 def test_native_provider_roundtrip(monkeypatch, provider, model, operation, response_body):
@@ -160,11 +182,20 @@ def test_native_provider_roundtrip(monkeypatch, provider, model, operation, resp
                 assert body['requests'][0]['content']['parts'][0]['text'] == 'hello'
             usage = client.get('/admin/usage/requests', headers=admin).json()[0]
             if operation == 'generation':
-                expected_output = response_body['usage'].get('output_tokens') if provider == 'anthropic' else response_body['usageMetadata'].get('candidatesTokenCount')
-                expected_input = None if provider == 'anthropic' and response_body['usage'].get('cache_read_input_tokens') else 7
+                native = response_body.get('usage') or response_body['usageMetadata']
+                expected_input = 7 if {'input_tokens', 'promptTokenCount'} & set(native) else None
+                expected_output = (native.get('output_tokens') if provider == 'anthropic'
+                                   else 3 if native['totalTokenCount'] == 10 else None)
                 assert usage['input_tokens'] == expected_input and usage['output_tokens'] == expected_output
                 if expected_output is None or expected_input is None:
                     assert usage['estimated_cost'] is None
+                else:
+                    assert float(usage['estimated_cost']) == (expected_input + expected_output) / 100
+                    client_usage = result.json()['usage']
+                    assert client_usage['prompt_tokens'] == expected_input and client_usage['completion_tokens'] == expected_output
+                    assert client_usage['total_tokens'] == usage['total_tokens'] == expected_input + expected_output
+                cached = native.get('cache_read_input_tokens') or native.get('cachedContentTokenCount')
+                assert usage['cached_input_tokens'] == (cached if expected_input else None)
             else:
                 assert usage['input_tokens'] is None and usage['total_tokens'] is None
                 assert usage['estimated_cost'] is None
@@ -319,3 +350,40 @@ def test_litellm_uses_offline_tokenizer_without_download(monkeypatch):
     for model in ('together_ai/meta-llama/Llama-3.3-70B-Instruct-Turbo', 'cohere/command-r-plus'):
         assert utils.select_tokenizer(model)['type'] == 'openai_tokenizer'
     assert calls == []
+
+
+@pytest.mark.parametrize(('option', 'status'), [({'stop':['END']}, 200), ({'n':2}, 400), ({'seed':1}, 400)])
+def test_options_unknown_to_the_provider_are_refused_instead_of_dropped(monkeypatch, option, status):
+    monkeypatch.setenv('MAGPIE_ADMIN_TOKEN', 'a' * 40)
+    monkeypatch.setenv('MAGPIE_ENCRYPTION_KEY', Fernet.generate_key().decode())
+    engine = create_engine('sqlite://', connect_args={'check_same_thread':False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        session.add(CatalogLock(id=1)); session.commit()
+    def get_db():
+        with Session(engine) as session: yield session
+    app.dependency_overrides[db_session] = get_db
+    sent = []
+    class FakeHTTP:
+        async def post(self, url, **kwargs):
+            sent.append(kwargs.get('json') or json.loads(kwargs['data']))
+            return httpx.Response(200, request=httpx.Request('POST', url), json={'id':'msg', 'type':'message', 'role':'assistant',
+                'model':'claude-sonnet-4-5', 'content':[{'type':'text','text':'ok'}], 'stop_reason':'end_turn', 'usage':{'input_tokens':1,'output_tokens':1}})
+    for module in ('litellm.llms.custom_httpx.llm_http_handler', 'litellm.llms.anthropic.chat.handler'):
+        monkeypatch.setattr(importlib.import_module(module), 'get_async_httpx_client', lambda **kwargs: FakeHTTP())
+    try:
+        with TestClient(app) as client:
+            admin = {'Authorization':'Bearer ' + 'a'*40}
+            provider = client.post('/admin/providers', headers=admin, json={'name':'a','provider_type':'anthropic','api_key':'mock-secret'}).json()
+            model = client.post('/admin/models', headers=admin, json={'alias':'native','provider_id':provider['id'],'upstream_model':'claude-sonnet-4-5','operations':['generation']}).json()
+            key = client.post('/admin/api-keys', headers=admin, json={'name':'test','model_ids':[model['id']]}).json()['key']
+            response = client.post('/v1/chat/completions', headers={'Authorization':'Bearer '+key},
+                json={'model':'native','messages':[{'role':'user','content':'hello'}],'max_tokens':8, **option})
+            assert response.status_code == status, response.text
+            if status == 200:
+                assert sent[0]['stop_sequences'] == ['END']
+            else:
+                assert not sent and response.json()['error']['message'] == 'The provider of this model does not support a requested option'
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
