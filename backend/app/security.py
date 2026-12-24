@@ -1,7 +1,9 @@
 import hashlib
 import hmac
 import os
+import re
 import secrets
+import time
 from cryptography.fernet import Fernet
 from fastapi import HTTPException
 
@@ -32,6 +34,38 @@ def new_client_key() -> str:
 
 def hash_key(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+LOGIN_DEVICE_COOKIE = 'magpie_login_device'
+LOGIN_DEVICE_SECONDS = 90 * 24 * 3600
+
+
+def _login_device_signature(username: str, body: str) -> str | None:
+    secret = os.environ.get('MAGPIE_ENCRYPTION_KEY', '')
+    if not secret:
+        return None
+    key = hmac.digest(secret.encode(), b'magpie-login-device-v1', 'sha256')
+    return hmac.new(key, f'{username}\0{body}'.encode(), hashlib.sha256).hexdigest()
+
+
+def new_login_device(username: str) -> str | None:
+    """Mark a browser that has completed a password login for this account.
+
+    The value is not a credential: it only selects a separate login counter, so
+    failures sent by others cannot lock out a browser that has signed in before.
+    """
+    body = f'{secrets.token_hex(16)}.{int(time.time()) + LOGIN_DEVICE_SECONDS}'
+    signature = _login_device_signature(username, body)
+    return f'{body}.{signature}' if signature else None
+
+
+def login_device(username: str, value: str | None) -> str | None:
+    """Return the device identifier if the value was issued for this account."""
+    match = re.fullmatch(r'(([0-9a-f]{32})\.([0-9]{1,12}))\.([0-9a-f]{64})', value or '', re.ASCII)
+    if not match or int(match[3]) < time.time():
+        return None
+    signature = _login_device_signature(username, match[1])
+    return match[2] if signature and hmac.compare_digest(signature, match[4]) else None
 
 
 def password_hash(password: str) -> str:

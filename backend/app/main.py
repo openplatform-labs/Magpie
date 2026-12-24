@@ -27,7 +27,7 @@ from .database import engine
 from .request_limit import BodyLimitMiddleware
 from .models import AdminSession, AdminUser, BootstrapLock, CatalogLock, AuditLog, BudgetReservation, CapabilityVerificationEvent, KeyBudget, OperationalPolicy, ClientKey, ClientKeyGrant, ModelCapability, ModelPrice, ModelRegistration, ProviderConnection, UsageRecord
 from . import observability, providers, rate_limit
-from .security import cipher, decrypt_secret, encrypt_secret, hash_key, new_client_key, password_hash, password_verify, valid_bootstrap_token
+from .security import LOGIN_DEVICE_COOKIE, LOGIN_DEVICE_SECONDS, cipher, decrypt_secret, encrypt_secret, hash_key, login_device, new_client_key, new_login_device, password_hash, password_verify, valid_bootstrap_token
 
 app = FastAPI(title="Magpie", version="0.2.0")
 app.add_middleware(BodyLimitMiddleware)
@@ -910,7 +910,8 @@ def reset_admin_password(user_id: int, body: NewPassword, db: DB, actor: Admin):
 
 @app.post("/admin/sessions", status_code=201)
 def login(body: AdminCredentials, request: Request, db: DB):
-    rate_limit.login_attempt(db, body.username, request.client.host if request.client else "unknown")
+    device = login_device(body.username, request.cookies.get(LOGIN_DEVICE_COOKIE))
+    rate_limit.login_attempt(db, body.username, request.client.host if request.client else "unknown", device)
     user = db.scalar(select(AdminUser).where(AdminUser.username == body.username))
     observed_hash = user.password_hash if user else DUMMY_PASSWORD_HASH
     password_valid = password_verify(body.password, observed_hash)
@@ -928,7 +929,11 @@ def login(body: AdminCredentials, request: Request, db: DB):
     db.add(session)
     observability.audit(db, "admin.login", "admin_user", user.id, actor=f"admin:{user.id}")
     commit(db)
-    return JSONResponse({"token": raw, "expires_at": expires_at.isoformat()}, status_code=201, headers={"Cache-Control": "no-store"})
+    response = JSONResponse({"token": raw, "expires_at": expires_at.isoformat()}, status_code=201, headers={"Cache-Control": "no-store"})
+    if marker := new_login_device(body.username):
+        response.set_cookie(LOGIN_DEVICE_COOKIE, marker, max_age=LOGIN_DEVICE_SECONDS, path="/admin/sessions",
+                            secure=request.url.scheme == "https", httponly=True, samesite="strict")
+    return response
 
 
 @app.delete("/admin/sessions/current", status_code=204)

@@ -33,7 +33,7 @@ def consume(db, key):
         raise HTTPException(429, 'Request rate limit exceeded', headers={'Retry-After': str(60 - now.second)})
 
 
-def login_attempt(db, username, peer):
+def login_attempt(db, username, peer, device=None):
     from .models import LoginRateCounter
     from .security import hash_key
     dialect = db.get_bind().dialect.name
@@ -49,8 +49,12 @@ def login_attempt(db, username, peer):
     now = now.astimezone(timezone.utc)
     window = now.replace(second=0, microsecond=0)
     counter = LoginRateCounter.__table__
-    # Connection peer is authoritative; forwarded headers are intentionally not trusted.
-    for scope, maximum in [('user:' + username.casefold(), 10), ('peer:' + peer, 50)]:
+    # The peer is the connection address. The server replaces it with a forwarded
+    # address only for proxies listed in FORWARDED_ALLOW_IPS. A browser that has
+    # signed in to this account before has its own counter: anyone can exhaust the
+    # shared ones, including every client that arrives through the same proxy.
+    scopes = [('device:' + device, 10)] if device else [('user:' + username.casefold(), 10), ('peer:' + peer, 50)]
+    for scope, maximum in scopes:
         statement = insert(counter).values(scope_hash=hash_key(scope), window_start=window, count=1)
         statement = statement.on_conflict_do_update(
             index_elements=[counter.c.scope_hash, counter.c.window_start],

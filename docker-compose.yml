@@ -20,6 +20,8 @@ services:
       MAGPIE_ALLOWED_PROVIDER_BASES: ${MAGPIE_ALLOWED_PROVIDER_BASES:-}
       MAGPIE_PROVIDER_TIMEOUT_SECONDS: ${MAGPIE_PROVIDER_TIMEOUT_SECONDS:-60}
       MAGPIE_ENCRYPTION_KEY: ${MAGPIE_ENCRYPTION_KEY:?Set MAGPIE_ENCRYPTION_KEY in .env}
+      # Accept the client address from the bundled Nginx on a private Compose network.
+      FORWARDED_ALLOW_IPS: ${MAGPIE_FORWARDED_ALLOW_IPS:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fd00::/8}
     depends_on:
       db:
         condition: service_healthy

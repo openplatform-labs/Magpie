@@ -1297,6 +1297,77 @@ def test_admin_login_throttling(context, monkeypatch):
     assert response.status_code == 429 and 1 <= int(response.headers['retry-after']) <= 60
 
 
+def freeze_login_window(monkeypatch):
+    from datetime import datetime, timezone
+    from sqlalchemy import literal
+    from app import rate_limit
+    monkeypatch.setattr(rate_limit.func, 'current_timestamp', lambda: literal(datetime(2026, 1, 1, 12, 0, 10, tzinfo=timezone.utc)))
+
+
+@pytest.mark.parametrize('attack', ['same_proxy', 'same_account'])
+def test_failed_logins_by_others_do_not_lock_out_a_known_browser(context, monkeypatch, attack):
+    from app import main
+    freeze_login_window(monkeypatch)
+    client, _ = context
+    # The limiter is under test, not Scrypt; keep the many attempts quick.
+    monkeypatch.setattr(main, 'password_verify', lambda password, stored: password == account['password'])
+    account = {'username':'main-admin', 'password':'correct admin password'}
+    assert client.post('/admin/users', headers=admin(), json=account).status_code == 201
+    first = client.post('/admin/sessions', json=account)
+    assert first.status_code == 201
+    cookie = first.headers['set-cookie']
+    assert all(part in cookie for part in ('HttpOnly', 'SameSite=strict', 'Path=/admin/sessions')) and 'Secure' not in cookie
+    assert account['username'] not in cookie
+    known = dict(client.cookies)
+    client.cookies.clear()
+    for index in range(50):
+        username = f'attacker-{index}' if attack == 'same_proxy' else account['username']
+        client.post('/admin/sessions', json={'username':username, 'password':'not the right password'})
+    # Unknown browsers stay limited, even with the correct password.
+    assert client.post('/admin/sessions', json=account).status_code == 429
+    client.cookies.update(known)
+    assert client.post('/admin/sessions', json=account).status_code == 201
+
+
+def test_login_device_marker_is_bound_limited_and_not_a_credential(context, monkeypatch):
+    from app import main, security
+    freeze_login_window(monkeypatch)
+    client, _ = context
+    monkeypatch.setattr(main, 'password_verify', lambda password, stored: password == 'correct admin password')
+    marker = security.new_login_device('main-admin')
+    assert security.login_device('main-admin', marker) == marker.split('.')[0]
+    body, signature = marker.rsplit('.', 1)
+    device, expires = body.split('.')
+    for value in (None, '', 'x', body, f'{device}.{int(expires) + 1}.{signature}', f'{body}.{"0" * 64}', marker + '\n'):
+        assert security.login_device('main-admin', value) is None
+    assert security.login_device('other-admin', marker) is None
+    with monkeypatch.context() as later:
+        later.setattr(security.time, 'time', lambda: int(expires) + 1)
+        assert security.login_device('main-admin', marker) is None
+    assert client.post('/admin/users', headers=admin(), json={'username':'main-admin','password':'correct admin password'}).status_code == 201
+    headers = {'Cookie': f'{security.LOGIN_DEVICE_COOKIE}={marker}'}
+    wrong = {'username':'main-admin', 'password':'not the right password'}
+    assert [client.post('/admin/sessions', headers=headers, json=wrong).status_code for _ in range(11)] == [401] * 10 + [429]
+    monkeypatch.setenv('MAGPIE_ENCRYPTION_KEY', '')
+    assert security.new_login_device('main-admin') is None and security.login_device('main-admin', marker) is None
+
+
+def test_login_limit_uses_the_client_address_from_a_trusted_proxy_only(context, monkeypatch):
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+    from app import main
+    freeze_login_window(monkeypatch)
+    monkeypatch.setattr(main, 'password_verify', lambda password, stored: False)
+    proxied = ProxyHeadersMiddleware(app, trusted_hosts='172.16.0.0/12')
+    def attempt(client, index, address):
+        return client.post('/admin/sessions', headers={'X-Forwarded-For':address},
+                           json={'username':f'user-{index}', 'password':'not the right password'}).status_code
+    nginx, direct = TestClient(proxied, client=('172.20.0.5', 1)), TestClient(proxied, client=('198.51.100.9', 1))
+    assert [attempt(nginx, index, '203.0.113.7') for index in range(51)] == [401] * 50 + [429]
+    assert attempt(nginx, 60, '203.0.113.8') == 401
+    # A client that is not a trusted proxy cannot choose its own address.
+    assert [attempt(direct, 100 + index, f'192.0.2.{index}') for index in range(51)] == [401] * 50 + [429]
+
+
 def test_cost_uses_registered_price_and_preserves_unknown_usage(context, monkeypatch):
     from decimal import Decimal
     client, _ = context
