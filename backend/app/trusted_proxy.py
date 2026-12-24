@@ -87,12 +87,12 @@ def verified_claims(raw, method, target, body):
         raise HTTPException(401, 'Invalid credentials') from None
 
 
-async def authenticate(request, db, raw):
+def authenticate(request, db, raw, body):
     target = request.scope.get('raw_path', request.url.path.encode()).decode('ascii')
     query = request.scope.get('query_string', b'')
     if query:
         target += '?' + query.decode('ascii')
-    claims = verified_claims(raw, request.method, target, await request.body())
+    claims = verified_claims(raw, request.method, target, body)
     actor = 'px:' + hashlib.sha256(('\0'.join([claims['iss'], claims['sub'], claims['actor_kind'], claims.get('agent_id', '')])).encode()).hexdigest()[:24]
     request.state.proxy_claims = claims
     if request.method != 'GET':

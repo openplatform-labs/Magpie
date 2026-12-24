@@ -30,6 +30,21 @@ def context(monkeypatch):
 def admin():
     return {'Authorization': 'Bearer ' + 'a' * 40}
 
+def record_loop_queries(db):
+    """Collect, per SQL statement, whether it blocked the event loop thread."""
+    import asyncio
+    from sqlalchemy import event
+    on_loop = []
+    def record(*_):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            on_loop.append(False)
+        else:
+            on_loop.append(True)
+    event.listen(db, 'before_cursor_execute', record)
+    return on_loop
+
 def test_removed_sso_routes_and_legacy_sessions_are_inactive_without_deleting_data(context):
     from datetime import datetime, timedelta, timezone
     from app.maintenance import prune
@@ -391,6 +406,25 @@ def test_authenticated_admin_failures_are_audited_without_request_data(context):
     assert any('POST /admin/providers 422' == item['target_id'] for item in failures)
     assert any('PUT /admin/providers/{provider_id}/key 404' == item['target_id'] for item in failures)
     assert secret not in str(audit) and '987654' not in str(audit)
+
+
+def test_admin_failure_audits_do_not_query_on_the_event_loop(context, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+    from app import main
+    client, db = context
+    on_loop = record_loop_queries(db)
+    body = {'name':'off-loop', 'provider_type':'openai', 'api_key':'fake'}
+    assert client.post('/admin/providers', headers=admin(), json={'name':'bad'}).status_code == 422
+    assert client.delete('/admin/providers/987654/key', headers=admin()).status_code == 404
+    for error, status in ((RuntimeError('fault'), 500), (OperationalError('SELECT 1', {}, Exception('fault')), 503)):
+        def fail(_, error=error):
+            raise error
+        monkeypatch.setattr(main, 'encrypt_secret', fail)
+        assert client.post('/admin/providers', headers=admin(), json=body).status_code == status
+    targets = [item['target_id'] for item in client.get('/admin/audit', headers=admin()).json()]
+    assert targets == ['POST /admin/providers 503', 'POST /admin/providers 500',
+                       'DELETE /admin/providers/{provider_id}/key 404', 'POST /admin/providers 422']
+    assert on_loop and not any(on_loop)
 
 
 def test_unexpected_admin_failure_rolls_back_and_audits(context, monkeypatch, caplog):
@@ -3004,6 +3038,18 @@ def test_provider_discovery_uses_bounded_mock_transport(context, monkeypatch, ki
     assert len(seen) == 1 and 'synthetic-secret' not in result.text
     assert any(row['action'] == 'provider.discover' for row in client.get('/admin/audit', headers=admin()).json())
     assert client.post(f'/admin/providers/{provider_id}/discover').status_code == 401
+
+
+def test_provider_discovery_does_not_query_on_the_event_loop(context, monkeypatch):
+    client, db = context
+    provider = client.post('/admin/providers', headers=admin(), json={'name':'off-loop', 'provider_type':'exaone', 'api_key':'fake'}).json()['id']
+    async def discover(*_):
+        return {'models': [], 'partial': False}
+    monkeypatch.setattr(providers, 'discover_models', discover)
+    on_loop = record_loop_queries(db)
+    assert client.post(f'/admin/providers/{provider}/discover', headers=admin()).status_code == 200
+    assert client.get('/admin/audit', headers=admin()).json()[0]['action'] == 'provider.discover'
+    assert on_loop and not any(on_loop)
 
 
 def test_provider_discovery_handles_missing_key_and_sanitizes_failures(context, monkeypatch):

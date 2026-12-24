@@ -35,7 +35,7 @@ DUMMY_PASSWORD_HASH = password_hash("unused-dummy-password")
 logger = logging.getLogger(__name__)
 
 
-def audit_admin_failure(request: Request, status: int):
+async def audit_admin_failure(request: Request, status: int):
     """Audit authenticated management failures without persisting request data.
 
     Unauthenticated attempts are deliberately excluded here to avoid allowing
@@ -49,19 +49,21 @@ def audit_admin_failure(request: Request, status: int):
         return
     # Route templates are server-defined; never store a raw path or request input.
     target = f"{request.method} {route.path} {status}"[:100]
-    try:
-        db.rollback()
-        observability.audit(db, "admin.request.failed", "admin_endpoint", target, actor=actor)
-        db.commit()
-    except Exception:
-        db.rollback()
-        logger.warning("Failed to persist admin failure audit")
+    def record():
+        try:
+            db.rollback()
+            observability.audit(db, "admin.request.failed", "admin_endpoint", target, actor=actor)
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.warning("Failed to persist admin failure audit")
+    await db_work(record)
 
 
 @app.exception_handler(RequestValidationError)
 async def validation_error(request, exc):
     # Validation errors can contain plaintext secrets in their input fields.
-    audit_admin_failure(request, 422)
+    await audit_admin_failure(request, 422)
     if request.url.path.startswith("/v1/"):
         return JSONResponse(status_code=400, content={"error": {"message": "Invalid request", "type": "invalid_request_error", "code": "invalid_request"}})
     return JSONResponse(status_code=422, content={"detail": [{"loc": e["loc"], "msg": e["msg"], "type": e["type"]} for e in exc.errors()]})
@@ -69,7 +71,7 @@ async def validation_error(request, exc):
 
 @app.exception_handler(StarletteHTTPException)
 async def http_error(request, exc):
-    audit_admin_failure(request, exc.status_code)
+    await audit_admin_failure(request, exc.status_code)
     if request.url.path.startswith("/v1/"):
         categories = {400: ("invalid_request_error", "invalid_request"), 401: ("authentication_error", "invalid_api_key"),
                       403: ("permission_error", "model_access_denied"), 404: ("invalid_request_error", "not_found"),
@@ -82,7 +84,7 @@ async def http_error(request, exc):
 
 @app.exception_handler(Exception)
 async def unexpected_error(request, exc):
-    audit_admin_failure(request, 500)
+    await audit_admin_failure(request, 500)
     if request.url.path.startswith('/v1/'):
         return JSONResponse(status_code=500, content={"error": {"message": "Internal server error", "type": "api_error", "code": "internal_error"}})
     return JSONResponse(status_code=500, content={"detail": "Internal server error"})
@@ -91,7 +93,7 @@ async def unexpected_error(request, exc):
 @app.exception_handler(SQLAlchemyError)
 async def database_error(request, exc):
     # Database exceptions can contain SQL parameters or connection details.
-    audit_admin_failure(request, 503)
+    await audit_admin_failure(request, 503)
     if request.url.path.startswith('/v1/'):
         return JSONResponse(status_code=503, content={"error": {"message": "Database unavailable", "type": "api_error", "code": "database_unavailable"}})
     return JSONResponse(status_code=503, content={"detail": "Database unavailable"})
@@ -153,13 +155,25 @@ def db_session():
 
 
 DB = Annotated[Session, Depends(db_session)]
-async def admin_auth(request: Request, db: DB, authorization: str | None = Header(default=None)) -> str:
+
+
+async def delegated_body(request: Request, authorization: str | None = Header(default=None)) -> bytes | None:
+    """Read the exact signed bytes; the only authentication step that needs the event loop."""
+    if authorization and authorization.startswith("Bearer mgd_"):
+        return await request.body()
+    return None
+
+
+# Keep this synchronous: FastAPI then runs its blocking database work in a worker
+# thread, so a slow lookup cannot stall every other request and stream.
+def admin_auth(request: Request, db: DB, signed_body: Annotated[bytes | None, Depends(delegated_body)],
+               authorization: str | None = Header(default=None)) -> str:
     raw = authorization.removeprefix("Bearer ") if authorization and authorization.startswith("Bearer ") else ""
     if raw.startswith('mgd_'):
         if len(raw) > 4096:
             raise HTTPException(401, "Invalid credentials")
         from .trusted_proxy import authenticate
-        return await authenticate(request, db, raw[4:])
+        return authenticate(request, db, raw[4:], signed_body)
     if len(raw) > 512:
         raise HTTPException(401, "Invalid credentials")
     session = db.scalar(select(AdminSession).join(AdminUser, AdminSession.user_id == AdminUser.id).where(
@@ -953,26 +967,31 @@ def provider_credential_health(db: DB, _: Admin):
 
 @app.post('/admin/providers/{provider_id}/discover')
 async def discover_provider_models(provider_id: int, db: DB, actor: Admin):
-    provider = db.get(ProviderConnection, provider_id)
-    if not provider or not provider.active:
-        raise HTTPException(404, 'Provider is not active')
-    public_catalog = provider.provider_type in providers.PUBLIC_DISCOVERY_PROVIDERS
-    if not provider.encrypted_api_key and not public_catalog:
-        raise HTTPException(400, 'provider_key_missing')
-    secret = None
-    if not public_catalog:
-        try:
-            secret = decrypt_secret(provider.encrypted_api_key)
-        except Exception:
-            raise HTTPException(503, 'provider_key_unavailable') from None
-    provider_type, base = provider.provider_type, provider.base_url
-    db.rollback()  # Do not hold a DB transaction open during the external request.
+    def prepare():
+        provider = db.get(ProviderConnection, provider_id)
+        if not provider or not provider.active:
+            raise HTTPException(404, 'Provider is not active')
+        public_catalog = provider.provider_type in providers.PUBLIC_DISCOVERY_PROVIDERS
+        if not provider.encrypted_api_key and not public_catalog:
+            raise HTTPException(400, 'provider_key_missing')
+        secret = None
+        if not public_catalog:
+            try:
+                secret = decrypt_secret(provider.encrypted_api_key)
+            except Exception:
+                raise HTTPException(503, 'provider_key_unavailable') from None
+        provider_type, base = provider.provider_type, provider.base_url
+        db.rollback()  # Do not hold a DB transaction open during the external request.
+        return provider_type, secret, base
+    provider_type, secret, base = await db_work(prepare)
     try:
         result = await providers.discover_models(provider_type, secret, base)
     except providers.DiscoveryError as exc:
         raise HTTPException(502, 'provider_' + exc.code) from None
-    observability.audit(db, 'provider.discover', 'provider', provider_id, actor=actor)
-    commit(db)
+    def record():
+        observability.audit(db, 'provider.discover', 'provider', provider_id, actor=actor)
+        commit(db)
+    await db_work(record)
     return result
 
 

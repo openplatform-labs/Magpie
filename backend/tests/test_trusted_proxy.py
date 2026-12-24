@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.models import AuditLog, ProviderConnection, TrustedProxyRequest
 from app.trusted_proxy import configuration
-from test_api import context
+from test_api import context, record_loop_queries
 
 
 @pytest.fixture
@@ -156,3 +156,15 @@ def test_owned_request_lookup_does_not_disclose_other_subject(context, signing):
     assert result.json()['audits'][0]['action'] == 'provider.create'
     other, _ = issue(target=target, changes={'sub':str(uuid.uuid4())})
     assert client.get(target, headers=other).status_code == 404
+
+
+def test_admin_authentication_does_not_query_on_the_event_loop(context, signing):
+    client, db = context
+    issue, _ = signing
+    on_loop = record_loop_queries(db)
+    assert client.get('/admin/providers', headers={'Authorization':'Bearer '+'a'*40}).status_code == 200
+    assert client.get('/admin/providers', headers={'Authorization':'Bearer mga_unknown'}).status_code == 401
+    body = json.dumps({'name':'off-loop','provider_type':'openai'}).encode()
+    headers, _ = issue('POST', body=body)
+    assert client.post('/admin/providers', content=body, headers=headers).status_code == 201
+    assert on_loop and not any(on_loop)
