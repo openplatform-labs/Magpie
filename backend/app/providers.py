@@ -232,9 +232,12 @@ async def discover_models(provider_type: str, secret: str | None, custom_base: s
         raise DiscoveryError('unavailable') from None
 
 
+def configured_bases() -> set[str]:
+    return {item.strip().rstrip('/') for item in os.environ.get('MAGPIE_ALLOWED_PROVIDER_BASES', '').split(',') if item.strip()}
+
+
 def validate_custom_base(base: str | None) -> str:
-    allowed = {item.strip().rstrip('/') for item in os.environ.get('MAGPIE_ALLOWED_PROVIDER_BASES', '').split(',') if item.strip()}
-    if not base or base.rstrip('/') not in allowed:
+    if not base or base.rstrip('/') not in configured_bases():
         raise ValueError('Provider base is not in the configured allowlist')
     parsed = urlsplit(base)
     if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:

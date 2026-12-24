@@ -1,0 +1,1679 @@
+{
+ "models": {
+  "messages": [
+   {
+    "version": "1.0",
+    "deleteSurface": {
+     "surfaceId": "magpie_models"
+    }
+   },
+   {
+    "version": "1.0",
+    "createSurface": {
+     "surfaceId": "magpie_models",
+     "catalogId": "https://github.com/openplatform-labs/Magpie/a2ui/admin/v1",
+     "components": [
+      {
+       "id": "root",
+       "component": "Column",
+       "children": [
+        "c0",
+        "c2",
+        "c3",
+        "c14",
+        "c15",
+        "c24"
+       ]
+      },
+      {
+       "id": "c0",
+       "component": "PlainText",
+       "text": {
+        "@path": "/texts/0"
+       },
+       "variant": "title"
+      },
+      {
+       "id": "c1",
+       "component": "PlainText",
+       "text": {
+        "@path": "text"
+       },
+       "variant": "notice",
+       "@accessibility": {
+        "live": "polite"
+       }
+      },
+      {
+       "id": "c2",
+       "component": "Column",
+       "children": {
+        "componentId": "c1",
+        "path": "/notices"
+       }
+      },
+      {
+       "id": "c3",
+       "component": "PlainText",
+       "text": "생성형, 판단형, 임베딩 모델을 등록하고 관리합니다.",
+       "variant": "body"
+      },
+      {
+       "id": "c4",
+       "component": "PlainText",
+       "text": "모델 등록",
+       "variant": "body"
+      },
+      {
+       "id": "c5",
+       "component": "Button",
+       "child": "c4",
+       "variant": "primary",
+       "action": {
+        "event": {
+         "name": "open",
+         "context": {
+          "surface": "model_new",
+          "params": {}
+         }
+        }
+       }
+      },
+      {
+       "id": "c6",
+       "component": "PlainText",
+       "text": "전체",
+       "variant": "body"
+      },
+      {
+       "id": "c7",
+       "component": "Button",
+       "child": "c6",
+       "variant": "default",
+       "action": {
+        "event": {
+         "name": "open",
+         "context": {
+          "surface": "models",
+          "params": {}
+         }
+        }
+       }
+      },
+      {
+       "id": "c8",
+       "component": "PlainText",
+       "text": "생성형",
+       "variant": "body"
+      },
+      {
+       "id": "c9",
+       "component": "Button",
+       "child": "c8",
+       "variant": "default",
+       "action": {
+        "event": {
+         "name": "open",
+         "context": {
+          "surface": "models",
+          "params": {
+           "operation": "generation"
+          }
+         }
+        }
+       }
+      },
+      {
+       "id": "c10",
+       "component": "PlainText",
+       "text": "임베딩",
+       "variant": "body"
+      },
+      {
+       "id": "c11",
+       "component": "Button",
+       "child": "c10",
+       "variant": "default",
+       "action": {
+        "event": {
+         "name": "open",
+         "context": {
+          "surface": "models",
+          "params": {
+           "operation": "embedding"
+          }
+         }
+        }
+       }
+      },
+      {
+       "id": "c12",
+       "component": "PlainText",
+       "text": "판단형",
+       "variant": "body"
+      },
+      {
+       "id": "c13",
+       "component": "Button",
+       "child": "c12",
+       "variant": "default",
+       "action": {
+        "event": {
+         "name": "open",
+         "context": {
+          "surface": "models",
+          "params": {
+           "operation": "decision"
+          }
+         }
+        }
+       }
+      },
+      {
+       "id": "c14",
+       "component": "Row",
+       "children": [
+        "c5",
+        "c7",
+        "c9",
+        "c11",
+        "c13"
+       ]
+      },
+      {
+       "id": "c15",
+       "component": "PlainText",
+       "text": "전체 모델",
+       "variant": "heading"
+      },
+      {
+       "id": "c16",
+       "component": "PlainText",
+       "text": {
+        "@path": "label"
+       },
+       "variant": "body"
+      },
+      {
+       "id": "c17",
+       "component": "Button",
+       "child": "c16",
+       "variant": "default",
+       "action": {
+        "event": {
+         "name": "open",
+         "context": {
+          "surface": {
+           "@path": "surface"
+          },
+          "params": {
+           "@path": "params"
+          }
+         }
+        }
+       },
+       "@accessibility": {
+        "label": {
+         "@path": "hint"
+        }
+       }
+      },
+      {
+       "id": "c18",
+       "component": "PlainText",
+       "text": {
+        "@path": "title"
+       },
+       "variant": "strong"
+      },
+      {
+       "id": "c19",
+       "component": "PlainText",
+       "text": {
+        "@path": "text"
+       },
+       "variant": "body"
+      },
+      {
+       "id": "c20",
+       "component": "Column",
+       "children": {
+        "componentId": "c19",
+        "path": "lines"
+       }
+      },
+      {
+       "id": "c21",
+       "component": "Row",
+       "children": {
+        "componentId": "c17",
+        "path": "actions"
+       }
+      },
+      {
+       "id": "c22",
+       "component": "Column",
+       "children": [
+        "c18",
+        "c20",
+        "c21"
+       ]
+      },
+      {
+       "id": "c23",
+       "component": "Card",
+       "child": "c22"
+      },
+      {
+       "id": "c24",
+       "component": "List",
+       "children": {
+        "componentId": "c23",
+        "path": "/rows"
+       }
+      }
+     ],
+     "dataModel": {
+      "texts": [
+       "모델"
+      ],
+      "options": {},
+      "form": {},
+      "errors": [],
+      "notices": [],
+      "rows": [
+       {
+        "title": "chat",
+        "lines": [
+         {
+          "text": "<img src=x onerror=alert(1)> **b** [x](javascript:1) ${/form/name} {\"@path\":\"/form\"} · vendor/chat"
+         },
+         {
+          "text": "생성형 · 활성"
+         }
+        ],
+        "actions": [
+         {
+          "label": "수정",
+          "surface": "model_form",
+          "params": {
+           "model_id": 1
+          },
+          "hint": "chat 수정"
+         },
+         {
+          "label": "가격",
+          "surface": "prices",
+          "params": {
+           "model_id": 1
+          },
+          "hint": "chat 가격"
+         },
+         {
+          "label": "비활성화",
+          "surface": "confirm",
+          "params": {
+           "action": "model_set_active",
+           "id": 1,
+           "active": false
+          },
+          "hint": "chat 비활성화"
+         }
+        ]
+       }
+      ]
+     }
+    }
+   }
+  ]
+ },
+ "prices": {
+  "messages": [
+   {
+    "version": "1.0",
+    "deleteSurface": {
+     "surfaceId": "magpie_prices"
+    }
+   },
+   {
+    "version": "1.0",
+    "createSurface": {
+     "surfaceId": "magpie_prices",
+     "catalogId": "https://github.com/openplatform-labs/Magpie/a2ui/admin/v1",
+     "components": [
+      {
+       "id": "root",
+       "component": "Column",
+       "children": [
+        "c0",
+        "c2",
+        "c3",
+        "c4",
+        "c5",
+        "c6",
+        "c7",
+        "c8",
+        "c9",
+        "c10",
+        "c12",
+        "c17",
+        "c18",
+        "c19",
+        "c28"
+       ]
+      },
+      {
+       "id": "c0",
+       "component": "PlainText",
+       "text": {
+        "@path": "/texts/0"
+       },
+       "variant": "title"
+      },
+      {
+       "id": "c1",
+       "component": "PlainText",
+       "text": {
+        "@path": "text"
+       },
+       "variant": "notice",
+       "@accessibility": {
+        "live": "polite"
+       }
+      },
+      {
+       "id": "c2",
+       "component": "Column",
+       "children": {
+        "componentId": "c1",
+        "path": "/notices"
+       }
+      },
+      {
+       "id": "c3",
+       "component": "PlainText",
+       "text": "등록한 가격은 이후 요청의 추정 비용에만 적용됩니다. 가격은 수정하거나 삭제할 수 없으며, 새 가격을 등록하면 이전 가격을 대신합니다.",
+       "variant": "body"
+      },
+      {
+       "id": "c4",
+       "component": "PlainText",
+       "text": "새 가격",
+       "variant": "heading"
+      },
+      {
+       "id": "c5",
+       "component": "TextField",
+       "label": "통화 (영문 대문자 3자, 예: USD)",
+       "value": {
+        "@path": "/form/currency"
+       },
+       "variant": "shortText"
+      },
+      {
+       "id": "c6",
+       "component": "TextField",
+       "label": "입력 100만 토큰당 가격",
+       "value": {
+        "@path": "/form/input_per_million"
+       },
+       "variant": "number"
+      },
+      {
+       "id": "c7",
+       "component": "TextField",
+       "label": "출력 100만 토큰당 가격",
+       "value": {
+        "@path": "/form/output_per_million"
+       },
+       "variant": "number"
+      },
+      {
+       "id": "c8",
+       "component": "TextField",
+       "label": "캐시 읽기 100만 토큰당 가격 (선택)",
+       "value": {
+        "@path": "/form/cached_input_per_million"
+       },
+       "variant": "number"
+      },
+      {
+       "id": "c9",
+       "component": "TextField",
+       "label": "캐시 쓰기 100만 토큰당 가격 (선택)",
+       "value": {
+        "@path": "/form/cache_write_per_million"
+       },
+       "variant": "number"
+      },
+      {
+       "id": "c10",
+       "component": "PlainText",
+       "text": "캐시 읽기 가격이 없으면 입력 가격으로 계산합니다. 캐시 쓰기 가격이 없으면 캐시를 쓴 요청의 비용은 미확인으로 남습니다.",
+       "variant": "caption"
+      },
+      {
+       "id": "c11",
+       "component": "PlainText",
+       "text": {
+        "@path": "text"
+       },
+       "variant": "error",
+       "@accessibility": {
+        "live": "assertive"
+       }
+      },
+      {
+       "id": "c12",
+       "component": "Column",
+       "children": {
+        "componentId": "c11",
+        "path": "/errors"
+       }
+      },
+      {
+       "id": "c13",
+       "component": "PlainText",
+       "text": "가격 등록",
+       "variant": "body"
+      },
+      {
+       "id": "c14",
+       "component": "Button",
+       "child": "c13",
+       "variant": "primary",
+       "action": {
+        "event": {
+         "name": "price_create",
+         "context": {
+          "model_id": {
+           "@path": "/form/model_id"
+          },
+          "operation": {
+           "@path": "/form/operation"
+          },
+          "basis": {
+           "@path": "/form/basis"
+          },
+          "currency": {
+           "@path": "/form/currency"
+          },
+          "input_per_million": {
+           "@path": "/form/input_per_million"
+          },
+          "output_per_million": {
+           "@path": "/form/output_per_million"
+          },
+          "cached_input_per_million": {
+           "@path": "/form/cached_input_per_million"
+          },
+          "cache_write_per_million": {
+           "@path": "/form/cache_write_per_million"
+          }
+         }
+        }
+       },
+       "@checks": [
+        {
+         "condition": {
+          "@call": "required",
+          "args": {
+           "value": {
+            "@path": "/form/currency"
+           }
+          }
+         },
+         "message": "통화: 필수 항목입니다."
+        },
+        {
+         "condition": {
+          "@call": "required",
+          "args": {
+           "value": {
+            "@path": "/form/input_per_million"
+           }
+          }
+         },
+         "message": "입력 100만 토큰당 가격: 필수 항목입니다."
+        },
+        {
+         "condition": {
+          "@call": "required",
+          "args": {
+           "value": {
+            "@path": "/form/output_per_million"
+           }
+          }
+         },
+         "message": "출력 100만 토큰당 가격: 필수 항목입니다."
+        }
+       ]
+      },
+      {
+       "id": "c15",
+       "component": "PlainText",
+       "text": "모델 목록",
+       "variant": "body"
+      },
+      {
+       "id": "c16",
+       "component": "Button",
+       "child": "c15",
+       "variant": "default",
+       "action": {
+        "event": {
+         "name": "open",
+         "context": {
+          "surface": "models",
+          "params": {}
+         }
+        }
+       }
+      },
+      {
+       "id": "c17",
+       "component": "Row",
+       "children": [
+        "c14",
+        "c16"
+       ]
+      },
+      {
+       "id": "c18",
+       "component": "PlainText",
+       "text": "가격 이력",
+       "variant": "heading"
+      },
+      {
+       "id": "c19",
+       "component": "PlainText",
+       "text": "시각은 UTC 기준입니다.",
+       "variant": "caption"
+      },
+      {
+       "id": "c20",
+       "component": "PlainText",
+       "text": {
+        "@path": "label"
+       },
+       "variant": "body"
+      },
+      {
+       "id": "c21",
+       "component": "Button",
+       "child": "c20",
+       "variant": "default",
+       "action": {
+        "event": {
+         "name": "open",
+         "context": {
+          "surface": {
+           "@path": "surface"
+          },
+          "params": {
+           "@path": "params"
+          }
+         }
+        }
+       },
+       "@accessibility": {
+        "label": {
+         "@path": "hint"
+        }
+       }
+      },
+      {
+       "id": "c22",
+       "component": "PlainText",
+       "text": {
+        "@path": "title"
+       },
+       "variant": "strong"
+      },
+      {
+       "id": "c23",
+       "component": "PlainText",
+       "text": {
+        "@path": "text"
+       },
+       "variant": "body"
+      },
+      {
+       "id": "c24",
+       "component": "Column",
+       "children": {
+        "componentId": "c23",
+        "path": "lines"
+       }
+      },
+      {
+       "id": "c25",
+       "component": "Row",
+       "children": {
+        "componentId": "c21",
+        "path": "actions"
+       }
+      },
+      {
+       "id": "c26",
+       "component": "Column",
+       "children": [
+        "c22",
+        "c24",
+        "c25"
+       ]
+      },
+      {
+       "id": "c27",
+       "component": "Card",
+       "child": "c26"
+      },
+      {
+       "id": "c28",
+       "component": "List",
+       "children": {
+        "componentId": "c27",
+        "path": "/rows"
+       }
+      }
+     ],
+     "dataModel": {
+      "texts": [
+       "chat 가격"
+      ],
+      "options": {},
+      "form": {
+       "model_id": 1,
+       "operation": "generation",
+       "basis": "tokens",
+       "currency": "",
+       "input_per_million": "",
+       "output_per_million": "",
+       "cached_input_per_million": "",
+       "cache_write_per_million": ""
+      },
+      "errors": [],
+      "notices": [],
+      "rows": [
+       {
+        "title": "현재 적용",
+        "lines": [
+         {
+          "text": "생성형 · 2026-01-02:0304"
+         },
+         {
+          "text": "입력 1.5 · 출력 10 USD (100만 토큰당)"
+         }
+        ],
+        "actions": []
+       }
+      ]
+     }
+    }
+   }
+  ]
+ },
+ "key_form": {
+  "messages": [
+   {
+    "version": "1.0",
+    "deleteSurface": {
+     "surfaceId": "magpie_key_form"
+    }
+   },
+   {
+    "version": "1.0",
+    "createSurface": {
+     "surfaceId": "magpie_key_form",
+     "catalogId": "https://github.com/openplatform-labs/Magpie/a2ui/admin/v1",
+     "components": [
+      {
+       "id": "root",
+       "component": "Column",
+       "children": [
+        "c0",
+        "c2",
+        "c3",
+        "c4",
+        "c5",
+        "c6",
+        "c7",
+        "c9",
+        "c14"
+       ]
+      },
+      {
+       "id": "c0",
+       "component": "PlainText",
+       "text": {
+        "@path": "/texts/0"
+       },
+       "variant": "title"
+      },
+      {
+       "id": "c1",
+       "component": "PlainText",
+       "text": {
+        "@path": "text"
+       },
+       "variant": "notice",
+       "@accessibility": {
+        "live": "polite"
+       }
+      },
+      {
+       "id": "c2",
+       "component": "Column",
+       "children": {
+        "componentId": "c1",
+        "path": "/notices"
+       }
+      },
+      {
+       "id": "c3",
+       "component": "TextField",
+       "label": "키 이름",
+       "value": {
+        "@path": "/form/name"
+       },
+       "variant": "shortText"
+      },
+      {
+       "id": "c4",
+       "component": "ChoicePicker",
+       "label": "허용 모델 (여러 개 선택 가능)",
+       "value": {
+        "@path": "/form/model_ids"
+       },
+       "variant": "multipleSelection",
+       "options": [
+        {
+         "value": "1",
+         "label": {
+          "@path": "/options/model_ids/0"
+         }
+        }
+       ]
+      },
+      {
+       "id": "c5",
+       "component": "TextField",
+       "label": "분당 요청 제한 (선택)",
+       "value": {
+        "@path": "/form/requests_per_minute"
+       },
+       "variant": "number"
+      },
+      {
+       "id": "c6",
+       "component": "DateTimeInput",
+       "label": "만료 시각 (선택, UTC 기준)",
+       "value": {
+        "@path": "/form/expires_at"
+       },
+       "enableDate": true,
+       "enableTime": true
+      },
+      {
+       "id": "c7",
+       "component": "PlainText",
+       "text": "발급된 키는 한 번만 표시됩니다.",
+       "variant": "body"
+      },
+      {
+       "id": "c8",
+       "component": "PlainText",
+       "text": {
+        "@path": "text"
+       },
+       "variant": "error",
+       "@accessibility": {
+        "live": "assertive"
+       }
+      },
+      {
+       "id": "c9",
+       "component": "Column",
+       "children": {
+        "componentId": "c8",
+        "path": "/errors"
+       }
+      },
+      {
+       "id": "c10",
+       "component": "PlainText",
+       "text": "키 발급",
+       "variant": "body"
+      },
+      {
+       "id": "c11",
+       "component": "Button",
+       "child": "c10",
+       "variant": "primary",
+       "action": {
+        "event": {
+         "name": "key_issue",
+         "context": {
+          "name": {
+           "@path": "/form/name"
+          },
+          "model_ids": {
+           "@path": "/form/model_ids"
+          },
+          "requests_per_minute": {
+           "@path": "/form/requests_per_minute"
+          },
+          "expires_at": {
+           "@path": "/form/expires_at"
+          }
+         }
+        }
+       },
+       "@checks": [
+        {
+         "condition": {
+          "@call": "required",
+          "args": {
+           "value": {
+            "@path": "/form/name"
+           }
+          }
+         },
+         "message": "이름: 필수 항목입니다."
+        },
+        {
+         "condition": {
+          "@call": "required",
+          "args": {
+           "value": {
+            "@path": "/form/model_ids"
+           }
+          }
+         },
+         "message": "허용 모델: 필수 항목입니다."
+        }
+       ]
+      },
+      {
+       "id": "c12",
+       "component": "PlainText",
+       "text": "취소",
+       "variant": "body"
+      },
+      {
+       "id": "c13",
+       "component": "Button",
+       "child": "c12",
+       "variant": "default",
+       "action": {
+        "event": {
+         "name": "open",
+         "context": {
+          "surface": "keys",
+          "params": {}
+         }
+        }
+       }
+      },
+      {
+       "id": "c14",
+       "component": "Row",
+       "children": [
+        "c11",
+        "c13"
+       ]
+      }
+     ],
+     "dataModel": {
+      "texts": [
+       "클라이언트 키 발급"
+      ],
+      "options": {
+       "model_ids": [
+        "chat"
+       ]
+      },
+      "form": {
+       "name": "",
+       "model_ids": [],
+       "requests_per_minute": "",
+       "expires_at": ""
+      },
+      "errors": [],
+      "notices": []
+     }
+    }
+   }
+  ]
+ },
+ "usage": {
+  "messages": [
+   {
+    "version": "1.0",
+    "deleteSurface": {
+     "surfaceId": "magpie_usage"
+    }
+   },
+   {
+    "version": "1.0",
+    "createSurface": {
+     "surfaceId": "magpie_usage",
+     "catalogId": "https://github.com/openplatform-labs/Magpie/a2ui/admin/v1",
+     "components": [
+      {
+       "id": "root",
+       "component": "Column",
+       "children": [
+        "c0",
+        "c2",
+        "c3",
+        "c10",
+        "c11",
+        "c12",
+        "c13",
+        "c14",
+        "c15",
+        "c16",
+        "c21",
+        "c22",
+        "c31",
+        "c32",
+        "c33",
+        "c34",
+        "c35"
+       ]
+      },
+      {
+       "id": "c0",
+       "component": "PlainText",
+       "text": {
+        "@path": "/texts/0"
+       },
+       "variant": "title"
+      },
+      {
+       "id": "c1",
+       "component": "PlainText",
+       "text": {
+        "@path": "text"
+       },
+       "variant": "notice",
+       "@accessibility": {
+        "live": "polite"
+       }
+      },
+      {
+       "id": "c2",
+       "component": "Column",
+       "children": {
+        "componentId": "c1",
+        "path": "/notices"
+       }
+      },
+      {
+       "id": "c3",
+       "component": "PlainText",
+       "text": "시각은 UTC 기준입니다.",
+       "variant": "body"
+      },
+      {
+       "id": "c4",
+       "component": "PlainText",
+       "text": "요청 시도 보기",
+       "variant": "body"
+      },
+      {
+       "id": "c5",
+       "component": "Button",
+       "child": "c4",
+       "variant": "default",
+       "action": {
+        "event": {
+         "name": "open",
+         "context": {
+          "surface": "requests",
+          "params": {
+           "@path": "/params/0"
+          }
+         }
+        }
+       }
+      },
+      {
+       "id": "c6",
+       "component": "PlainText",
+       "text": "감사 이력",
+       "variant": "body"
+      },
+      {
+       "id": "c7",
+       "component": "Button",
+       "child": "c6",
+       "variant": "default",
+       "action": {
+        "event": {
+         "name": "open",
+         "context": {
+          "surface": "audit",
+          "params": {}
+         }
+        }
+       }
+      },
+      {
+       "id": "c8",
+       "component": "PlainText",
+       "text": "이력 정리",
+       "variant": "body"
+      },
+      {
+       "id": "c9",
+       "component": "Button",
+       "child": "c8",
+       "variant": "default",
+       "action": {
+        "event": {
+         "name": "open",
+         "context": {
+          "surface": "retention",
+          "params": {}
+         }
+        }
+       }
+      },
+      {
+       "id": "c10",
+       "component": "Row",
+       "children": [
+        "c5",
+        "c7",
+        "c9"
+       ]
+      },
+      {
+       "id": "c11",
+       "component": "DateTimeInput",
+       "label": "시작 시간",
+       "value": {
+        "@path": "/form/start"
+       },
+       "enableDate": true,
+       "enableTime": true
+      },
+      {
+       "id": "c12",
+       "component": "DateTimeInput",
+       "label": "종료 시간 (미포함)",
+       "value": {
+        "@path": "/form/end"
+       },
+       "enableDate": true,
+       "enableTime": true
+      },
+      {
+       "id": "c13",
+       "component": "ChoicePicker",
+       "label": "작업",
+       "value": {
+        "@path": "/form/operation"
+       },
+       "variant": "mutuallyExclusive",
+       "options": [
+        {
+         "value": "",
+         "label": {
+          "@path": "/options/operation/0"
+         }
+        },
+        {
+         "value": "generation",
+         "label": {
+          "@path": "/options/operation/1"
+         }
+        },
+        {
+         "value": "embedding",
+         "label": {
+          "@path": "/options/operation/2"
+         }
+        },
+        {
+         "value": "decision",
+         "label": {
+          "@path": "/options/operation/3"
+         }
+        }
+       ]
+      },
+      {
+       "id": "c14",
+       "component": "ChoicePicker",
+       "label": "모델",
+       "value": {
+        "@path": "/form/model_id"
+       },
+       "variant": "mutuallyExclusive",
+       "options": [
+        {
+         "value": "",
+         "label": {
+          "@path": "/options/model_id/0"
+         }
+        },
+        {
+         "value": "1",
+         "label": {
+          "@path": "/options/model_id/1"
+         }
+        }
+       ]
+      },
+      {
+       "id": "c15",
+       "component": "ChoicePicker",
+       "label": "키",
+       "value": {
+        "@path": "/form/key_id"
+       },
+       "variant": "mutuallyExclusive",
+       "options": [
+        {
+         "value": "",
+         "label": {
+          "@path": "/options/key_id/0"
+         }
+        }
+       ]
+      },
+      {
+       "id": "c16",
+       "component": "ChoicePicker",
+       "label": "상태",
+       "value": {
+        "@path": "/form/status"
+       },
+       "variant": "mutuallyExclusive",
+       "options": [
+        {
+         "value": "",
+         "label": {
+          "@path": "/options/status/0"
+         }
+        },
+        {
+         "value": "success",
+         "label": {
+          "@path": "/options/status/1"
+         }
+        },
+        {
+         "value": "error",
+         "label": {
+          "@path": "/options/status/2"
+         }
+        },
+        {
+         "value": "interrupted",
+         "label": {
+          "@path": "/options/status/3"
+         }
+        },
+        {
+         "value": "started",
+         "label": {
+          "@path": "/options/status/4"
+         }
+        },
+        {
+         "value": "unknown",
+         "label": {
+          "@path": "/options/status/5"
+         }
+        }
+       ]
+      },
+      {
+       "id": "c17",
+       "component": "PlainText",
+       "text": "조회",
+       "variant": "body"
+      },
+      {
+       "id": "c18",
+       "component": "Button",
+       "child": "c17",
+       "variant": "primary",
+       "action": {
+        "event": {
+         "name": "open",
+         "context": {
+          "surface": "usage",
+          "params": {
+           "start": {
+            "@path": "/form/start"
+           },
+           "end": {
+            "@path": "/form/end"
+           },
+           "operation": {
+            "@path": "/form/operation"
+           },
+           "model_id": {
+            "@path": "/form/model_id"
+           },
+           "key_id": {
+            "@path": "/form/key_id"
+           },
+           "status": {
+            "@path": "/form/status"
+           }
+          }
+         }
+        }
+       }
+      },
+      {
+       "id": "c19",
+       "component": "PlainText",
+       "text": "조건 지우기",
+       "variant": "body"
+      },
+      {
+       "id": "c20",
+       "component": "Button",
+       "child": "c19",
+       "variant": "default",
+       "action": {
+        "event": {
+         "name": "open",
+         "context": {
+          "surface": "usage",
+          "params": {}
+         }
+        }
+       }
+      },
+      {
+       "id": "c21",
+       "component": "Row",
+       "children": [
+        "c18",
+        "c20"
+       ]
+      },
+      {
+       "id": "c22",
+       "component": "PlainText",
+       "text": "요청 현황",
+       "variant": "heading"
+      },
+      {
+       "id": "c23",
+       "component": "PlainText",
+       "text": {
+        "@path": "label"
+       },
+       "variant": "body"
+      },
+      {
+       "id": "c24",
+       "component": "Button",
+       "child": "c23",
+       "variant": "default",
+       "action": {
+        "event": {
+         "name": "open",
+         "context": {
+          "surface": {
+           "@path": "surface"
+          },
+          "params": {
+           "@path": "params"
+          }
+         }
+        }
+       },
+       "@accessibility": {
+        "label": {
+         "@path": "hint"
+        }
+       }
+      },
+      {
+       "id": "c25",
+       "component": "PlainText",
+       "text": {
+        "@path": "title"
+       },
+       "variant": "strong"
+      },
+      {
+       "id": "c26",
+       "component": "PlainText",
+       "text": {
+        "@path": "text"
+       },
+       "variant": "body"
+      },
+      {
+       "id": "c27",
+       "component": "Column",
+       "children": {
+        "componentId": "c26",
+        "path": "lines"
+       }
+      },
+      {
+       "id": "c28",
+       "component": "Row",
+       "children": {
+        "componentId": "c24",
+        "path": "actions"
+       }
+      },
+      {
+       "id": "c29",
+       "component": "Column",
+       "children": [
+        "c25",
+        "c27",
+        "c28"
+       ]
+      },
+      {
+       "id": "c30",
+       "component": "Card",
+       "child": "c29"
+      },
+      {
+       "id": "c31",
+       "component": "List",
+       "children": {
+        "componentId": "c30",
+        "path": "/metrics"
+       }
+      },
+      {
+       "id": "c32",
+       "component": "PlainText",
+       "text": "상태와 모델 필터는 개별 시도에 적용됩니다. 고유 요청 수는 필터에 일치하는 시도의 요청 ID를 중복 제거한 값입니다.",
+       "variant": "caption"
+      },
+      {
+       "id": "c33",
+       "component": "PlainText",
+       "text": "작업별 사용량",
+       "variant": "heading"
+      },
+      {
+       "id": "c34",
+       "component": "PlainText",
+       "text": "토큰 또는 비용이 미확인인 요청은 해당 합계에 포함되지 않습니다. 비용은 등록한 가격을 기준으로 한 추정치입니다.",
+       "variant": "caption"
+      },
+      {
+       "id": "c35",
+       "component": "PlainText",
+       "text": "기록된 요청이 없습니다.",
+       "variant": "body"
+      }
+     ],
+     "dataModel": {
+      "texts": [
+       "사용량"
+      ],
+      "options": {
+       "operation": [
+        "전체",
+        "생성형",
+        "임베딩",
+        "판단형"
+       ],
+       "model_id": [
+        "전체",
+        "chat"
+       ],
+       "key_id": [
+        "전체"
+       ],
+       "status": [
+        "전체",
+        "성공",
+        "실패",
+        "중단",
+        "진행 중 또는 미확인",
+        "결과 미확인으로 정리"
+       ]
+      },
+      "form": {
+       "start": "",
+       "end": "",
+       "operation": [
+        ""
+       ],
+       "model_id": [
+        ""
+       ],
+       "key_id": [
+        ""
+       ],
+       "status": [
+        ""
+       ]
+      },
+      "errors": [],
+      "notices": [],
+      "params": [
+       {}
+      ],
+      "metrics": [
+       {
+        "title": "0 / 0",
+        "lines": [
+         {
+          "text": "고유 요청 / 공급자 시도 · 재시도 0"
+         }
+        ],
+        "actions": []
+       },
+       {
+        "title": "0 / 0",
+        "lines": [
+         {
+          "text": "성공 / 실패"
+         },
+         {
+          "text": "중단 0 · 미완료 0 · 결과 미확인 0"
+         }
+        ],
+        "actions": []
+       },
+       {
+        "title": "—",
+        "lines": [
+         {
+          "text": "시도별 평균 소요 시간"
+         }
+        ],
+        "actions": []
+       }
+      ]
+     }
+    }
+   }
+  ]
+ },
+ "confirm": {
+  "messages": [
+   {
+    "version": "1.0",
+    "deleteSurface": {
+     "surfaceId": "magpie_confirm"
+    }
+   },
+   {
+    "version": "1.0",
+    "createSurface": {
+     "surfaceId": "magpie_confirm",
+     "catalogId": "https://github.com/openplatform-labs/Magpie/a2ui/admin/v1",
+     "components": [
+      {
+       "id": "root",
+       "component": "Column",
+       "children": [
+        "c0",
+        "c2",
+        "c3",
+        "c5",
+        "c10"
+       ]
+      },
+      {
+       "id": "c0",
+       "component": "PlainText",
+       "text": {
+        "@path": "/texts/0"
+       },
+       "variant": "title"
+      },
+      {
+       "id": "c1",
+       "component": "PlainText",
+       "text": {
+        "@path": "text"
+       },
+       "variant": "notice",
+       "@accessibility": {
+        "live": "polite"
+       }
+      },
+      {
+       "id": "c2",
+       "component": "Column",
+       "children": {
+        "componentId": "c1",
+        "path": "/notices"
+       }
+      },
+      {
+       "id": "c3",
+       "component": "PlainText",
+       "text": "이 공급자에 연결된 모델을 호출할 수 없게 됩니다. 이미 진행 중인 요청은 계속될 수 있습니다. 키를 다시 등록하려면 기존 관리 화면에서 입력해야 합니다.",
+       "variant": "body"
+      },
+      {
+       "id": "c4",
+       "component": "PlainText",
+       "text": {
+        "@path": "text"
+       },
+       "variant": "error",
+       "@accessibility": {
+        "live": "assertive"
+       }
+      },
+      {
+       "id": "c5",
+       "component": "Column",
+       "children": {
+        "componentId": "c4",
+        "path": "/errors"
+       }
+      },
+      {
+       "id": "c6",
+       "component": "PlainText",
+       "text": "공급자 키 제거",
+       "variant": "body"
+      },
+      {
+       "id": "c7",
+       "component": "Button",
+       "child": "c6",
+       "variant": "primary",
+       "action": {
+        "event": {
+         "name": "provider_key_remove",
+         "context": {
+          "provider_id": {
+           "@path": "/form/provider_id"
+          },
+          "confirm": true
+         }
+        }
+       }
+      },
+      {
+       "id": "c8",
+       "component": "PlainText",
+       "text": "취소",
+       "variant": "body"
+      },
+      {
+       "id": "c9",
+       "component": "Button",
+       "child": "c8",
+       "variant": "default",
+       "action": {
+        "event": {
+         "name": "open",
+         "context": {
+          "surface": "providers",
+          "params": {}
+         }
+        }
+       }
+      },
+      {
+       "id": "c10",
+       "component": "Row",
+       "children": [
+        "c7",
+        "c9"
+       ]
+      }
+     ],
+     "dataModel": {
+      "texts": [
+       "<img src=x onerror=alert(1)> **b** [x](javascript:1) ${/form/name} {\"@path\":\"/form\"}: 공급자 키 제거"
+      ],
+      "options": {},
+      "form": {
+       "provider_id": 1
+      },
+      "errors": [],
+      "notices": []
+     }
+    }
+   }
+  ]
+ },
+ "rejected": {
+  "detail": [
+   {
+    "loc": [
+     "body",
+     "action",
+     "context",
+     "currency"
+    ],
+    "msg": "String should match pattern '^[A-Z]{3}$'",
+    "type": "string_pattern_mismatch"
+   }
+  ],
+  "messages": [
+   {
+    "version": "1.0",
+    "updateDataModel": {
+     "surfaceId": "magpie_prices",
+     "path": "/errors",
+     "value": [
+      {
+       "text": "가격을 등록하지 못했습니다. 모델 용도와 입력한 가격을 확인하세요. 확인할 항목: 통화"
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

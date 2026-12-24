@@ -49,7 +49,9 @@ async def audit_admin_failure(request: Request, status: int):
     if not actor or db is None or not request.url.path.startswith('/admin/') or route is None:
         return
     # Route templates are server-defined; never store a raw path or request input.
-    target = f"{request.method} {route.path} {status}"[:100]
+    # The A2UI endpoint serves many actions; its allowlisted name says which one.
+    action = getattr(request.state, "a2ui_action", None)
+    target = f"{request.method} {route.path}{' ' + action if action else ''} {status}"[:100]
     def record():
         try:
             db.rollback()
@@ -83,16 +85,16 @@ def client_error_details(exc) -> dict:
 
 
 @app.exception_handler(RequestValidationError)
-async def validation_error(request, exc):
+async def validation_error(request, exc, **extra):
     # Validation errors can contain plaintext secrets in their input fields.
     await audit_admin_failure(request, 422)
     if request.url.path.startswith("/v1/"):
         return JSONResponse(status_code=400, content={"error": client_error_details(exc)})
-    return JSONResponse(status_code=422, content={"detail": [{"loc": e["loc"], "msg": e["msg"], "type": e["type"]} for e in exc.errors()]})
+    return JSONResponse(status_code=422, content={"detail": [{"loc": e["loc"], "msg": e["msg"], "type": e["type"]} for e in exc.errors()], **extra})
 
 
 @app.exception_handler(StarletteHTTPException)
-async def http_error(request, exc):
+async def http_error(request, exc, **extra):
     await audit_admin_failure(request, exc.status_code)
     if request.url.path.startswith("/v1/"):
         categories = {400: ("invalid_request_error", "invalid_request"), 401: ("authentication_error", "invalid_api_key"),
@@ -101,7 +103,7 @@ async def http_error(request, exc):
                       503: ("provider_error", "service_unavailable"), 504: ("provider_error", "provider_timeout")}
         kind, code = categories.get(exc.status_code, ("api_error", "api_error"))
         return JSONResponse(status_code=exc.status_code, content={"error": {"message": str(exc.detail), "type": kind, "code": code}}, headers=exc.headers)
-    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}, headers=exc.headers)
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail, **extra}, headers=exc.headers)
 
 
 @app.exception_handler(Exception)
@@ -217,6 +219,8 @@ def admin_auth(request: Request, db: DB, signed_body: Annotated[bytes | None, De
 
 
 Admin = Annotated[str, Depends(admin_auth)]
+IdempotencyKey = Annotated[str | None, Header(alias='Idempotency-Key', min_length=16, max_length=128, pattern=r'^[a-zA-Z0-9_-]+$')]
+PRICE_HISTORY_LIMIT = 500
 
 
 @app.get('/admin/proxy-requests/{request_id}')
@@ -1266,8 +1270,7 @@ def capability_verification_history(model_id: int, db: DB, _: Admin, limit: int 
 
 
 @app.post("/admin/api-keys", status_code=201)
-def create_key(body: KeyIn, db: DB, _: Admin,
-               idempotency_key: Annotated[str | None, Header(alias='Idempotency-Key', min_length=16, max_length=128, pattern=r'^[a-zA-Z0-9_-]+$')] = None):
+def create_key(body: KeyIn, db: DB, _: Admin, idempotency_key: IdempotencyKey = None):
     request_hash = hash_key(idempotency_key) if idempotency_key is not None else None
     if request_hash and db.scalar(select(ClientKey.id).where(ClientKey.creation_request_hash == request_hash)):
         raise HTTPException(409, 'Key issuance was already processed; inspect the key list')
@@ -1398,7 +1401,7 @@ def list_prices(db: DB, _: Admin, model_id: int | None = None):
     query = select(ModelPrice)
     if model_id is not None:
         query = query.where(ModelPrice.model_id == model_id)
-    rows = db.scalars(query.order_by(ModelPrice.effective_from.desc(), ModelPrice.id.desc()).limit(500)).all()
+    rows = db.scalars(query.order_by(ModelPrice.effective_from.desc(), ModelPrice.id.desc()).limit(PRICE_HISTORY_LIMIT)).all()
     return [{"id": p.id, "model_id": p.model_id, "operation": p.operation, "effective_from": p.effective_from,
              "currency": p.currency, "basis": p.basis, "pricing_version": p.pricing_version, "input_per_million": str(p.input_per_million) if p.input_per_million is not None else None,
              "output_per_million": str(p.output_per_million) if p.output_per_million is not None else None, "per_question": str(p.per_question) if p.per_question is not None else None,
@@ -1792,3 +1795,7 @@ async def embeddings(body: EmbeddingIn, db: DB, key: Client):
 @app.post("/v1/decisions")
 async def decisions(body: DecisionIn, db: DB, key: Client, typesafe_images: Annotated[str | None, Header(alias="TypeSafe-Danger-Zone-Images")] = None):
     return await invoke(body, "decision", db, key, providers.decision, decision_images_enabled=typesafe_images is not None and typesafe_images.strip().lower() == 'true')
+
+
+# Last: the A2UI module calls the endpoint functions above and adds its own routes.
+from . import a2ui  # noqa: E402,F401
