@@ -49,7 +49,9 @@ async def audit_admin_failure(request: Request, status: int):
     if not actor or db is None or not request.url.path.startswith('/admin/') or route is None:
         return
     # Route templates are server-defined; never store a raw path or request input.
-    target = f"{request.method} {route.path} {status}"[:100]
+    # The A2UI endpoint serves many actions; its allowlisted name says which one.
+    action = getattr(request.state, "a2ui_action", None)
+    target = f"{request.method} {route.path}{' ' + action if action else ''} {status}"[:100]
     def record():
         try:
             db.rollback()
@@ -82,13 +84,19 @@ def client_error_details(exc) -> dict:
     return {"message": message, "type": "invalid_request_error", "param": name, "code": "invalid_request"}
 
 
+def a2ui_messages(request) -> dict:
+    """Let a rejected A2UI action also show its reason in the surface."""
+    messages = getattr(request.state, "a2ui_messages", None)
+    return {"messages": messages} if messages else {}
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_error(request, exc):
     # Validation errors can contain plaintext secrets in their input fields.
     await audit_admin_failure(request, 422)
     if request.url.path.startswith("/v1/"):
         return JSONResponse(status_code=400, content={"error": client_error_details(exc)})
-    return JSONResponse(status_code=422, content={"detail": [{"loc": e["loc"], "msg": e["msg"], "type": e["type"]} for e in exc.errors()]})
+    return JSONResponse(status_code=422, content={"detail": [{"loc": e["loc"], "msg": e["msg"], "type": e["type"]} for e in exc.errors()], **a2ui_messages(request)})
 
 
 @app.exception_handler(StarletteHTTPException)
@@ -101,7 +109,7 @@ async def http_error(request, exc):
                       503: ("provider_error", "service_unavailable"), 504: ("provider_error", "provider_timeout")}
         kind, code = categories.get(exc.status_code, ("api_error", "api_error"))
         return JSONResponse(status_code=exc.status_code, content={"error": {"message": str(exc.detail), "type": kind, "code": code}}, headers=exc.headers)
-    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}, headers=exc.headers)
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail, **a2ui_messages(request)}, headers=exc.headers)
 
 
 @app.exception_handler(Exception)
@@ -1792,3 +1800,7 @@ async def embeddings(body: EmbeddingIn, db: DB, key: Client):
 @app.post("/v1/decisions")
 async def decisions(body: DecisionIn, db: DB, key: Client, typesafe_images: Annotated[str | None, Header(alias="TypeSafe-Danger-Zone-Images")] = None):
     return await invoke(body, "decision", db, key, providers.decision, decision_images_enabled=typesafe_images is not None and typesafe_images.strip().lower() == 'true')
+
+
+# Last: the A2UI module calls the endpoint functions above and adds its own routes.
+from . import a2ui  # noqa: E402,F401

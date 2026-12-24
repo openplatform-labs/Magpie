@@ -62,6 +62,7 @@ PostgreSQL 19 정식 이미지 `postgres:19`를 사용합니다. `postgres:19rc2
 - `GET /admin/audit`: 최근 관리자 작업 이력
 - `GET /admin/operational-status`, `PUT /admin/operational-policy`: DB 크기 및 오래된 미완료 요청 상태와 조회 기준 설정
 - `POST /admin/retention/preview`, `POST /admin/retention/apply`: 이력 삭제 미리보기·수동 적용 (화면: **사용량 · 감사**의 **이력 정리**)
+- `GET /admin/a2ui/surfaces/{이름}`, `POST /admin/a2ui/actions`: 다른 제품의 UI에서 관리 화면을 표시하기 위한 A2UI 1.0 메시지 (미리 보기: `/a2ui`, [설명](docs/a2ui.md))
 
 관리 API는 `Authorization: Bearer <관리자 토큰>`이 필요합니다. API 요청 필드는 현재 명시된 일부만 허용되며 나머지는 오류로 반환합니다. `/v1` 오류 메시지와 `param`은 거부된 필드 이름을 알려 주며 전송한 값은 포함하지 않습니다. 모델 별칭은 영숫자, 점, 하이픈, 밑줄을 허용하며 공급자 모델 ID는 슬래시와 콜론도 허용합니다. 사용자 정의 공급자 주소는 운영자 허용 목록에 있어야 합니다. 공급자별로 지원하지 않는 기능은 미지원입니다. `/v1` 오류는 OpenAI 형태로 정규화하지만 완전한 호환성은 아직 검증되지 않았습니다.
 
@@ -72,6 +73,7 @@ PostgreSQL 19 정식 이미지 `postgres:19`를 사용합니다. `postgres:19rc2
 - 백엔드: `cd backend && uv sync && uv run python -m pytest -q` (모의 공급자, Python 소켓의 IP 연결과 DNS 조회 차단)
 - PostgreSQL 통합 검증: `docker compose exec -T backend python - < backend/tests/postgres_smoke.py` (임시 DB 생성·정리 권한 필요)
 - 프런트엔드: `cd frontend && npm ci && npm run build` (Node 26 등 Angular 22 지원 버전 필요). 개발 서버 `npm start`는 이 컴퓨터(`localhost:4200`)에서만 접속할 수 있습니다.
+- 프런트엔드 테스트: `cd frontend && node tests/run-session-test.cjs`. A2UI 화면 테스트는 백엔드가 만든 `frontend/tests/a2ui-surfaces.json`을 사용합니다. 서버의 화면을 바꾸면 `cd backend && UPDATE_A2UI_FIXTURE=1 uv run python -m pytest -q tests/test_a2ui.py`로 갱신하세요.
 - API 문서: 로컬 백엔드 `/docs`
 
 자세한 설계 및 구현 단계는 [통합 설계](docs/architecture.md), 단계별 근거와 남은 검증은 [검증 상태](docs/verification-status.md), 백업·복구는 [운영 문서](docs/operations.md)를 참조하세요.
