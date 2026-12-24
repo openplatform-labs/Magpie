@@ -1460,6 +1460,9 @@ def test_cached_input_is_recorded_and_priced(context, monkeypatch, raw, rates, e
     price = {'model_id':model_id, 'currency':'USD', 'basis':'tokens', 'input_per_million':'1', 'output_per_million':'2', **rates}
     assert client.post('/admin/prices', headers=admin(), json=price).status_code == 201
     listed = client.get('/admin/prices', headers=admin()).json()[0]
+    # The admin UI compares both versions to show which price applies.
+    model = next(item for item in client.get('/admin/models', headers=admin()).json() if item['id'] == model_id)
+    assert listed['pricing_version'] == model['pricing_version']
     for name in ('cached_input_per_million', 'cache_write_per_million'):
         assert (listed[name] and Decimal(listed[name])) == (Decimal(rates[name]) if name in rates else None)
     class Result(dict):

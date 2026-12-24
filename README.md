@@ -56,11 +56,12 @@ PostgreSQL 19 정식 이미지 `postgres:19`를 사용합니다. `postgres:19rc2
 - `POST /v1/embeddings`: 임베딩 호출
 - `PUT /admin/models/{id}/capabilities/{operation}/verification`, `GET /admin/models/{id}/verification-history`: 작업별 검증 상태 및 관리자 근거 기록
 - `POST /v1/decisions`: 텍스트·이미지와 predicate·choice·score 질문을 TypeSafe Jev 또는 OpenAI Decisions로 전달
-- `POST /admin/prices`, `GET /admin/prices`: 모델 가격 이력
+- `POST /admin/prices`, `GET /admin/prices`: 모델 가격 이력 (화면: 모델의 **가격** 버튼)
+- `GET /admin/users`, `PUT /admin/users/{id}/password`: 관리자 계정 목록과 비밀번호 변경 (화면: **관리자 계정**)
 - `GET /admin/metrics`, `/admin/usage`, `/admin/usage/requests`: 요청 현황과 작업·기간·모델·키별 집계 및 최근 요청
 - `GET /admin/audit`: 최근 관리자 작업 이력
 - `GET /admin/operational-status`, `PUT /admin/operational-policy`: DB 크기 및 오래된 미완료 요청 상태와 조회 기준 설정
-- `POST /admin/retention/preview`, `POST /admin/retention/apply`: 이력 삭제 미리보기·수동 적용
+- `POST /admin/retention/preview`, `POST /admin/retention/apply`: 이력 삭제 미리보기·수동 적용 (화면: **사용량 · 감사**의 **이력 정리**)
 
 관리 API는 `Authorization: Bearer <관리자 토큰>`이 필요합니다. API 요청 필드는 현재 명시된 일부만 허용되며 나머지는 오류로 반환합니다. `/v1` 오류 메시지와 `param`은 거부된 필드 이름을 알려 주며 전송한 값은 포함하지 않습니다. 모델 별칭은 영숫자, 점, 하이픈, 밑줄을 허용하며 공급자 모델 ID는 슬래시와 콜론도 허용합니다. 사용자 정의 공급자 주소는 운영자 허용 목록에 있어야 합니다. 공급자별로 지원하지 않는 기능은 미지원입니다. `/v1` 오류는 OpenAI 형태로 정규화하지만 완전한 호환성은 아직 검증되지 않았습니다.
 

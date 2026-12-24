@@ -668,7 +668,7 @@ def model_info(row: ModelRegistration):
     return {"id": row.id, "alias": row.alias, "provider": row.provider.name,
             "provider_id": row.provider_id, "upstream_model": row.upstream_model,
             "active": row.active, "operations": [cap.operation for cap in row.capabilities],
-            "verification_version": row.verification_version,
+            "verification_version": row.verification_version, "pricing_version": row.pricing_version,
             "capabilities": [{"operation": cap.operation, "api_mode": cap.api_mode, "verification_status": cap.verification_status} for cap in row.capabilities],
             "description": row.description, "embedding_dimensions": row.embedding_dimensions, "embedding_space": row.embedding_space,
             "supports_embedding_batch": row.supports_embedding_batch, "embedding_max_batch_size": row.embedding_max_batch_size,
