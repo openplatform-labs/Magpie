@@ -9,26 +9,27 @@ Two rules keep stored values inert in any renderer:
   stored values live in the data model only and are bound with "@path".
 - They are shown with PlainText, never with a component that parses Markdown.
 """
-import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_origin
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from . import main as api, providers
-from .main import DB, Admin, StrictModel
+from .main import DB, Admin, IdempotencyKey, StrictModel
 
 CATALOG_ID = 'https://github.com/openplatform-labs/Magpie/a2ui/admin/v1'
 PAGE = 50
 router = APIRouter(prefix='/admin/a2ui')
 
 Id = Annotated[int, Field(gt=0)]
+RequestId = Annotated[str, Field(pattern=r'^[0-9a-fA-F-]{36}$')]
+TimeText = Annotated[str, Field(max_length=40)]
 Operation = Literal['generation', 'embedding', 'decision']
 Group = Literal['general', 'decision', 'embedding']
 Status = Literal['started', 'success', 'error', 'interrupted', 'unknown']
@@ -56,15 +57,23 @@ class InvalidTime(ValueError):
     pass
 
 
+def stored_utc(value: datetime) -> datetime:
+    """Stored times are UTC, but SQLite returns them without an offset."""
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
 @dataclass
 class View:
     """What one response depends on besides stored data."""
     zone: Any = timezone.utc
-    zone_name: str = 'UTC'
     notice: str = ''
 
+    @property
+    def zone_note(self) -> str:
+        return f'시각은 {self.zone} 기준입니다.'
+
     def local(self, value: datetime) -> datetime:
-        return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).astimezone(self.zone)
+        return stored_utc(value).astimezone(self.zone)
 
     def show(self, value: datetime | None) -> str:
         return f'{self.local(value):%Y-%m-%d:%H%M}' if value else ''
@@ -91,7 +100,7 @@ class View:
 
 def view(tz: Annotated[str, Query(max_length=64)] = 'UTC') -> View:
     try:
-        return View(ZoneInfo(tz), tz)
+        return View(ZoneInfo(tz))
     except (LookupError, ValueError, OSError):
         # Zone databases differ between hosts. Every surface names its zone.
         return View()
@@ -110,15 +119,15 @@ def link(label: str, surface: str, **params) -> dict:
     return {'label': label, 'surface': surface, 'params': params}
 
 
-def row(title: str, lines: list[str | None], *links: dict) -> dict:
+def row(title: str, lines: list[str | None], *links: dict | None) -> dict:
+    """Empty lines and links are left out."""
     return {'title': title, 'lines': [{'text': line} for line in lines if line],
-            'actions': [{**item, 'hint': f'{title} {item["label"]}'} for item in links]}
+            'actions': [{**item, 'hint': f'{title} {item["label"]}'} for item in links if item]}
 
 
 class Surface:
     def __init__(self, view: View, name: str, title: str):
         self.name = name
-        self.view = view
         self.components: list[dict] = []
         self.children: list[str] = []
         self.data: dict[str, Any] = {'texts': [], 'options': {}, 'form': {}, 'errors': [],
@@ -357,7 +366,7 @@ def prices(db: DB, actor: Admin, view: CurrentView, model_id: Id, operation: Ope
     page.submit('가격 등록', 'price_create', 'models', required, back_label='모델 목록')
     rows = api.list_prices(db, actor, model_id)
     page.say('가격 이력', 'heading')
-    page.say(f'시각은 {view.zone_name} 기준입니다.' + (' 최근 500건만 표시합니다.' if len(rows) == 500 else ''), 'caption')
+    page.say(view.zone_note + (f' 최근 {len(rows)}건만 표시합니다.' if len(rows) == api.PRICE_HISTORY_LIMIT else ''), 'caption')
     page.rows('rows', [row(price_state(item, model, rows), [
         f'{OPERATIONS.get(item["operation"], "작업 미지정")} · {view.show(item["effective_from"])}', price_rates(item)]) for item in rows],
         '등록된 가격이 없습니다. 비용은 미확인으로 기록됩니다.')
@@ -371,18 +380,14 @@ def provider_list(db: DB, actor: Admin, view: CurrentView) -> dict:
     page = Surface(view, 'providers', '공급자')
     page.say('모델 공급자 연결을 관리합니다. 공급자 API 키 등록과 교체, 모델 조회는 기존 관리 화면에서 합니다.')
     page.bar(page.open('공급자 연결', 'provider_new', primary=True))
-    rows = []
-    for item in api.list_providers(db, actor):
-        links = [link('이름 수정', 'provider_name', provider_id=item['id'])]
-        if len(groups_of(item['provider_type'])) > 1:
-            links.append(link('그룹 변경', 'provider_group', provider_id=item['id']))
-        links.append(link('비활성화' if item['active'] else '활성화', 'confirm', action='provider_set_active', id=item['id'], active=not item['active']))
-        if item['configured']:
-            links.append(link('키 제거', 'confirm', action='provider_key_remove', id=item['id']))
-        rows.append(row(item['name'], [
-            f'{providers.PROVIDERS.get(item["provider_type"], {}).get("name", item["provider_type"])} · {GROUPS[item["model_group"]]}',
-            f'{"활성" if item["active"] else "비활성"} · {"키 등록됨" if item["configured"] else "키 없음"}', item['base_url']], *links))
-    page.rows('rows', rows, '연결된 공급자가 없습니다.')
+    page.rows('rows', [row(item['name'], [
+        f'{providers.PROVIDERS.get(item["provider_type"], {}).get("name", item["provider_type"])} · {GROUPS[item["model_group"]]}',
+        f'{"활성" if item["active"] else "비활성"} · {"키 등록됨" if item["configured"] else "키 없음"}', item['base_url']],
+        link('이름 수정', 'provider_name', provider_id=item['id']),
+        link('그룹 변경', 'provider_group', provider_id=item['id']) if len(groups_of(item['provider_type'])) > 1 else None,
+        link('비활성화' if item['active'] else '활성화', 'confirm', action='provider_set_active', id=item['id'], active=not item['active']),
+        link('키 제거', 'confirm', action='provider_key_remove', id=item['id']) if item['configured'] else None)
+        for item in api.list_providers(db, actor)], '연결된 공급자가 없습니다.')
     return page.response()
 
 
@@ -390,14 +395,14 @@ def groups_of(provider_type: str) -> list[str]:
     return [group for group in GROUPS if api.valid_provider_group(provider_type, group)]
 
 
-def allowed_bases() -> list[str]:
-    allowed = []
-    for item in os.environ.get('MAGPIE_ALLOWED_PROVIDER_BASES', '').split(','):
+def usable_bases() -> list[str]:
+    usable = []
+    for item in sorted(providers.configured_bases()):
         try:
-            allowed.append(providers.validate_custom_base(item.strip()))
+            usable.append(providers.validate_custom_base(item))
         except ValueError:
             continue
-    return sorted(set(allowed))
+    return usable
 
 
 @router.get('/surfaces/provider_new')
@@ -419,7 +424,7 @@ def provider_form(actor: Admin, view: CurrentView, provider_type: Annotated[str,
     page.data['form'].update(provider_type=provider_type, model_group=model_group)
     page.field('name', label='연결 이름')
     if provider_type == 'openai_compatible':
-        bases = allowed_bases()
+        bases = usable_bases()
         if not bases:
             page.say('허용된 API 주소가 없습니다. 서버의 MAGPIE_ALLOWED_PROVIDER_BASES에 주소를 먼저 등록하세요.')
             page.bar(page.open('취소', 'providers'))
@@ -457,7 +462,7 @@ def provider_group(db: DB, actor: Admin, view: CurrentView, provider_id: Id) -> 
 def keys(db: DB, actor: Admin, view: CurrentView) -> dict:
     names = {item['id']: item['alias'] for item in api.list_models(db, actor)}
     page = Surface(view, 'keys', '클라이언트 키')
-    page.say(f'추론 API를 호출하는 키를 발급하고 권한을 관리합니다. 시각은 {view.zone_name} 기준입니다.')
+    page.say(f'추론 API를 호출하는 키를 발급하고 권한을 관리합니다. {view.zone_note}')
     page.bar(page.open('키 발급', 'key_form', primary=True))
     def show(item: dict) -> dict:
         state = '폐기' if not item['active'] else '교체 필요' if item['legacy_budget'] else '만료' if item['expired'] else '활성'
@@ -466,7 +471,8 @@ def keys(db: DB, actor: Admin, view: CurrentView) -> dict:
             '기존 예산 제한이 있어 사용할 수 없습니다. 새 키를 발급하세요.' if item['active'] and item['legacy_budget'] else None,
             '허용 모델: ' + ', '.join(names.get(model, f'#{model}') for model in sorted(item['model_ids'])),
             f'분당 {item["requests_per_minute"] or "제한 없음"} · 만료 {view.show(item["expires_at"]) or "없음"}'],
-            *((link('권한 수정', 'key_form', key_id=item['id']), link('폐기', 'confirm', action='key_revoke', id=item['id'])) if item['active'] else ()))
+            link('권한 수정', 'key_form', key_id=item['id']) if item['active'] else None,
+            link('폐기', 'confirm', action='key_revoke', id=item['id']) if item['active'] else None)
     page.rows('rows', [show(item) for item in api.list_keys(db, actor)], '발급된 클라이언트 키가 없습니다.')
     return page.response()
 
@@ -490,7 +496,7 @@ def key_form(db: DB, actor: Admin, view: CurrentView, key_id: Id | None = None) 
     if any(item not in active for item in granted):
         page.say('비활성 모델이 허용 목록에 있습니다. 저장하면 비활성 모델은 이 키의 허용 목록에서 빠집니다.')
     page.field('requests_per_minute', key.get('requests_per_minute'), '분당 요청 제한 (선택)', 'number')
-    page.time('expires_at', view.picker(key.get('expires_at')), f'만료 시각 (선택, {view.zone_name} 기준)')
+    page.time('expires_at', view.picker(key.get('expires_at')), f'만료 시각 (선택, {view.zone} 기준)')
     if not key:
         page.say('발급된 키는 한 번만 표시됩니다.')
     page.submit('권한 저장' if key else '키 발급', 'key_update' if key else 'key_issue', 'keys', ('name', 'model_ids'))
@@ -502,10 +508,7 @@ def key_form(db: DB, actor: Admin, view: CurrentView, key_id: Id | None = None) 
 @dataclass
 class Filters:
     params: dict[str, Any] = field(default_factory=dict)
-    query: dict[str, Any] = field(default_factory=lambda: dict.fromkeys(('start', 'end', 'model_id', 'key_id', 'operation', 'status')))
-
-
-TimeText = Annotated[str, Field(max_length=40)]
+    query: dict[str, Any] = field(default_factory=dict)
 
 
 def parse_time(view: View, value: str | None) -> datetime | None:
@@ -517,10 +520,9 @@ def parse_time(view: View, value: str | None) -> datetime | None:
 
 def filters(view: CurrentView, start: TimeText | None = None, end: TimeText | None = None, model_id: Id | None = None,
             key_id: Id | None = None, operation: Operation | None = None, status: Status | None = None) -> Filters:
-    params = {key: value for key, value in dict(start=start, end=end, model_id=model_id, key_id=key_id,
-                                                operation=operation, status=status).items() if value is not None}
-    return Filters(params, dict(start=parse_time(view, start), end=parse_time(view, end), model_id=model_id,
-                                key_id=key_id, operation=operation, status=status))
+    query = dict(start=start, end=end, model_id=model_id, key_id=key_id, operation=operation, status=status)
+    params = {key: value for key, value in query.items() if value is not None}
+    return Filters(params, {**query, 'start': parse_time(view, start), 'end': parse_time(view, end)})
 
 
 CurrentFilters = Annotated[Filters, Depends(filters)]
@@ -536,8 +538,8 @@ def source(item: dict, model_names: dict, key_names: dict) -> str:
             + ('관리자 테스트' if key is None else f'키 {key_names.get(key, "")} #{key}'))
 
 
-def known(value: Any) -> str:
-    return '미확인' if value is None else f'{value:,}' if isinstance(value, int) else str(value)
+def known(value: int | None) -> str:
+    return '미확인' if value is None else f'{value:,}'
 
 
 def cost(value: str | None, currency: str | None) -> str:
@@ -561,7 +563,7 @@ def usage(db: DB, actor: Admin, view: CurrentView, chosen: CurrentFilters) -> di
     metrics = api.usage_metrics(db, actor, **chosen.query)
     rows = api.usage_summary(db, actor, **chosen.query)
     page = Surface(view, 'usage', '사용량')
-    page.say(f'시각은 {view.zone_name} 기준입니다.')
+    page.say(view.zone_note)
     page.bar(page.open('요청 시도 보기', 'requests', page_params(page, chosen)), page.open('감사 이력', 'audit'), page.open('이력 정리', 'retention'))
     filter_form(page, chosen, model_names, key_names, 'usage')
     page.say('요청 현황', 'heading')
@@ -590,7 +592,7 @@ def page_params(page: Surface, chosen: Filters, **extra) -> dict:
 
 @router.get('/surfaces/requests')
 def requests(db: DB, actor: Admin, view: CurrentView, chosen: CurrentFilters,
-             root_request_id: Annotated[str, Field(pattern=r'^[0-9a-fA-F-]{36}$')] | None = None,
+             root_request_id: RequestId | None = None,
              before_started_at: TimeText | None = None,
              before_request_id: Annotated[str, Field(min_length=1, max_length=36)] | None = None) -> dict:
     model_names, key_names = names_of(db, actor)
@@ -599,7 +601,7 @@ def requests(db: DB, actor: Admin, view: CurrentView, chosen: CurrentFilters,
     rows = found[:PAGE]
     root = {} if root_request_id is None else {'root_request_id': root_request_id}
     page = Surface(view, 'requests', '요청 시도')
-    page.say(f'시각은 {view.zone_name} 기준입니다.')
+    page.say(view.zone_note)
     active = [name for key, name in (('start', '시작'), ('end', '종료'), ('operation', '작업'), ('model_id', '모델'), ('key_id', '키'), ('status', '상태')) if key in chosen.params]
     page.show(f'적용한 조건: {", ".join(active) or "없음"}' + (f' · 요청 {root_request_id}' if root else ''), 'caption')
     page.field('root_request_id', root_request_id, '전체 요청 ID (선택)')
@@ -610,22 +612,22 @@ def requests(db: DB, actor: Admin, view: CurrentView, chosen: CurrentFilters,
         f'요청 당시 공급자 {item["provider_name_snapshot"] or "미기록"} ({item["provider_type_snapshot"] or "미기록"}) · 실제 모델 {item["upstream_model_snapshot"] or "미기록"}',
         f'{view.show(item["started_at"])} · {cost(item["estimated_cost"], item["currency"])}',
         f'결과 미확인 기록: {item["resolution_note"]} · {item["resolution_actor"]} · {view.show(item["resolved_at"])}' if item['resolved_at'] else None],
-        *((link('결과 미확인으로 정리', 'request_resolve', request_id=item['request_id']),) if item['status'] == 'started' else ()))
+        link('결과 미확인으로 정리', 'request_resolve', request_id=item['request_id']) if item['status'] == 'started' else None)
         for item in rows], '조건에 맞는 요청이 없습니다.')
     if len(found) > PAGE:
         last = rows[-1]
-        started = last['started_at'] if last['started_at'].tzinfo else last['started_at'].replace(tzinfo=timezone.utc)
-        page.bar(page.open('이전 요청 보기', 'requests', page_params(page, chosen, **root, before_started_at=started.isoformat(), before_request_id=last['request_id'])))
+        page.bar(page.open('이전 요청 보기', 'requests', page_params(
+            page, chosen, **root, before_started_at=stored_utc(last['started_at']).isoformat(), before_request_id=last['request_id'])))
     return page.response()
 
 
 @router.get('/surfaces/request_resolve')
-def request_resolve(actor: Admin, view: CurrentView, request_id: Annotated[str, Query(pattern=r'^[0-9a-fA-F-]{36}$')]) -> dict:
+def request_resolve(actor: Admin, view: CurrentView, request_id: RequestId) -> dict:
     page = Surface(view, 'request_resolve', '결과 미확인으로 정리')
     page.show(f'요청 {request_id}')
     page.say('공급자에서 처리 여부를 확인할 수 없는 요청을 정리합니다. 되돌릴 수 없으며 사용량과 비용은 미확인으로 남습니다.')
     page.data['form']['request_id'] = request_id
-    page.field('note', label='확인 내용', variant='longText')
+    page.field('note', variant='longText')
     page.submit('결과 미확인으로 정리', 'usage_resolve', 'requests', ('note',), confirm=True)
     return page.response()
 
@@ -634,7 +636,7 @@ def request_resolve(actor: Admin, view: CurrentView, request_id: Annotated[str, 
 def audit(db: DB, actor: Admin, view: CurrentView, before_id: Id | None = None) -> dict:
     found = api.audit_logs(db, actor, limit=PAGE + 1, before_id=before_id)
     page = Surface(view, 'audit', '감사 이력')
-    page.say(f'관리 작업 기록입니다. 시각은 {view.zone_name} 기준입니다.')
+    page.say(f'관리 작업 기록입니다. {view.zone_note}')
     page.bar(page.open('최신 이력', 'audit'), page.open('사용량', 'usage'), page.open('이력 정리', 'retention'))
     page.rows('rows', [row(item['action'], [f'{item["target_type"]} #{item["target_id"]}', view.show(item['created_at']), item['actor']])
                        for item in found[:PAGE]], '기록된 관리 작업이 없습니다.')
@@ -663,7 +665,7 @@ Days = Annotated[int, Query(ge=1, le=36500)]
 def retention_confirm(db: DB, actor: Admin, view: CurrentView, usage_days: Days, audit_days: Days) -> dict:
     preview = api.retention_preview(api.RetentionIn(usage_days=usage_days, audit_days=audit_days), db, actor)
     page = Surface(view, 'retention_confirm', '삭제 대상')
-    page.say(f'시각은 {view.zone_name} 기준입니다.')
+    page.say(view.zone_note)
     page.rows('rows', [
         row(f'요청 이력 {preview["usage_records"]:,}건', [f'최근 {usage_days:,}일 보존 · {view.show(preview["usage_cutoff"])} 이전에 완료']),
         row(f'감사 이력 {preview["audit_records"]:,}건', [f'최근 {audit_days:,}일 보존 · {view.show(preview["audit_cutoff"])} 이전에 기록'])], '')
@@ -728,7 +730,6 @@ class Action:
 
 
 ACTIONS: dict[str, Action] = {}
-LISTS = {'model_ids', 'operations'}
 
 
 def action(model: type[BaseModel], rejected: str, conflict: str = ''):
@@ -778,7 +779,7 @@ class KeyForm(StrictModel):
     name: str
     model_ids: list[Id]
     requests_per_minute: int | None = None
-    expires_at: Annotated[str, Field(max_length=40)] | None = None
+    expires_at: TimeText | None = None
 
 
 class KeyChange(KeyForm):
@@ -790,7 +791,7 @@ class KeyTarget(Confirmed):
 
 
 class Resolve(Confirmed, api.ResolveUsageIn):
-    request_id: Annotated[str, Field(pattern=r'^[0-9a-fA-F-]{36}$')]
+    request_id: RequestId
 
 
 class RetentionApply(Confirmed, api.RetentionIn):
@@ -869,9 +870,7 @@ def key_issue(body, call: Call) -> dict:
 def key_update(body, call: Call) -> dict:
     stored = find(api.list_keys(call.db, call.actor), body.key_id, 'API key not found')['expires_at']
     # The picker shows minutes: an untouched value must not lose its seconds.
-    expires = stored if stored and body.expires_at == call.view.picker(stored) else call.view.parse(body.expires_at)
-    if expires is not None and expires.tzinfo is None:
-        expires = expires.replace(tzinfo=timezone.utc)
+    expires = stored_utc(stored) if stored and body.expires_at == call.view.picker(stored) else call.view.parse(body.expires_at)
     api.update_key(body.key_id, api.KeyUpdate(**{**body.model_dump(exclude={'key_id'}), 'expires_at': expires}), call.db, call.actor)
     return call.then(f'{body.name} 키 권한을 저장했습니다.', keys)
 
@@ -917,11 +916,25 @@ class Envelope(StrictModel):
     action: ActionEvent
 
 
-def from_inputs(context: dict[str, Any]) -> dict[str, Any]:
+class Rejected(Exception):
+    """A refused action: the ordinary error, and a text that explains it in the surface."""
+    def __init__(self, error: HTTPException | RequestValidationError, surface_id: str, text: str):
+        self.error = error
+        self.messages = [{'version': '1.0', 'updateDataModel': {'surfaceId': surface_id, 'path': '/errors', 'value': [{'text': text}]}}]
+
+
+@api.app.exception_handler(Rejected)
+async def rejected(request: Request, exc: Rejected):
+    handler = api.validation_error if isinstance(exc.error, RequestValidationError) else api.http_error
+    return await handler(request, exc.error, messages=exc.messages)
+
+
+def from_inputs(model: type[BaseModel], context: dict[str, Any]) -> dict[str, Any]:
     """Translate A2UI input values: selections are lists, an empty input is ''."""
+    lists = {name for name, item in model.model_fields.items() if get_origin(item.annotation) is list}
     values = {}
     for key, value in context.items():
-        if isinstance(value, list) and key not in LISTS and len(value) < 2:
+        if isinstance(value, list) and key not in lists and len(value) < 2:
             value = value[0] if value else None
         values[key] = None if isinstance(value, str) and not value.strip() else value
     return values
@@ -929,28 +942,20 @@ def from_inputs(context: dict[str, Any]) -> dict[str, Any]:
 
 @router.post('/actions')
 def act(body: Envelope, request: Request, db: DB, actor: Admin, view: CurrentView,
-        idempotency_key: Annotated[str | None, Header(alias='Idempotency-Key', min_length=16, max_length=128, pattern=r'^[a-zA-Z0-9_-]+$')] = None) -> dict:
+        idempotency_key: IdempotencyKey = None) -> dict:
     event, chosen = body.action, ACTIONS[body.action.name]
     request.state.a2ui_action = event.name
     try:
-        result = chosen.run(chosen.model.model_validate(from_inputs(event.context)), Call(db, actor, view, idempotency_key))
-    except (ValidationError, HTTPException, InvalidTime) as error:
-        text = chosen.rejected
-        if isinstance(error, HTTPException):
-            if error.status_code >= 500:
-                raise
-            if error.status_code == 409:
-                text = chosen.conflict
-        else:
-            details = error.errors() if isinstance(error, ValidationError) else [{'loc': ('expires_at',), 'msg': 'Invalid time', 'type': 'value_error'}]
-            named = dict.fromkeys(FIELDS[item['loc'][0]] for item in details if item['loc'] and item['loc'][0] in FIELDS)
-            text += f' 확인할 항목: {", ".join(named)}' if named else ''
-        # app.main adds these messages to the unchanged error response.
-        request.state.a2ui_messages = [{'version': '1.0', 'updateDataModel': {
-            'surfaceId': event.surfaceId, 'path': '/errors', 'value': [{'text': text}]}}]
-        if isinstance(error, HTTPException):
+        result = chosen.run(chosen.model.model_validate(from_inputs(chosen.model, event.context)), Call(db, actor, view, idempotency_key))
+    except HTTPException as error:
+        if error.status_code >= 500:
             raise
-        raise RequestValidationError([{**item, 'loc': ('body', 'action', 'context', *item['loc'])} for item in details]) from None
+        raise Rejected(error, event.surfaceId, chosen.conflict if error.status_code == 409 else chosen.rejected) from None
+    except (ValidationError, InvalidTime) as error:
+        details = error.errors() if isinstance(error, ValidationError) else [{'loc': ('expires_at',), 'msg': 'Invalid time', 'type': 'value_error'}]
+        named = dict.fromkeys(FIELDS[item['loc'][0]] for item in details if item['loc'] and item['loc'][0] in FIELDS)
+        raise Rejected(RequestValidationError([{**item, 'loc': ('body', 'action', 'context', *item['loc'])} for item in details]), event.surfaceId,
+                       chosen.rejected + (f' 확인할 항목: {", ".join(named)}' if named else '')) from None
     if not any(message.get('deleteSurface', {}).get('surfaceId') == event.surfaceId for message in result['messages']):
         result['messages'].insert(0, {'version': '1.0', 'deleteSurface': {'surfaceId': event.surfaceId}})
     return result

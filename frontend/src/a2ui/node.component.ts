@@ -52,6 +52,7 @@ export abstract class SurfaceHost {
           </label>
         }
       }
+      @default never;
     }`,
   styles: [`
     :host { display:contents; }

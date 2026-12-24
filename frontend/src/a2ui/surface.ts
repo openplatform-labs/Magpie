@@ -7,10 +7,10 @@ import { signal } from '@angular/core';
  * messages only, and rejects everything else instead of guessing.
  */
 export const CATALOG_ID = 'https://github.com/openplatform-labs/Magpie/a2ui/admin/v1';
-export const COMPONENTS = ['PlainText', 'Row', 'Column', 'List', 'Card', 'Button', 'TextField', 'ChoicePicker', 'DateTimeInput'];
+export const COMPONENTS = ['PlainText', 'Row', 'Column', 'List', 'Card', 'Button', 'TextField', 'ChoicePicker', 'DateTimeInput'] as const;
 
 export type Data = null | boolean | number | string | Data[] | {[key: string]: Data};
-export interface SurfaceComponent { id: string; component: string; [property: string]: any }
+export interface SurfaceComponent { id: string; component: typeof COMPONENTS[number]; [property: string]: any }
 export interface Child { id: string; scope: string }
 export interface ActionMessage {
   version: '1.0';
@@ -37,12 +37,8 @@ function read(data: Data, keys: string[]): Data {
 function write(data: Data, keys: string[], value: Data): Data {
   if (keys.length === 0) return value;
   const [key, ...rest] = keys;
-  if (key === '__proto__') throw new Error('Invalid path');
-  if (Array.isArray(data)) {
-    if (!/^\d+$/.test(key) || Number(key) > data.length) throw new Error('Invalid path');
-    return Object.assign([...data], {[key]: write(data[Number(key)] ?? null, rest, value)});
-  }
-  if (data !== null && !isObject(data)) throw new Error('Invalid path');
+  // Inputs and messages write to objects only; lists are replaced as a whole.
+  if (key === '__proto__' || typeof data !== 'object' || Array.isArray(data)) throw new Error('Invalid path');
   const copy: {[key: string]: Data} = {...data};
   if (rest.length === 0 && value === null) delete copy[key];
   else copy[key] = write(copy[key] ?? null, rest, value);
@@ -57,7 +53,7 @@ export class Surface {
     if (!Array.isArray(components) || !isObject(data)) throw new Error('Invalid surface');
     for (const item of components) {
       if (!isObject(item) || typeof item['id'] !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(item['id']) || this.components.has(item['id'])) throw new Error('Invalid component');
-      if (!COMPONENTS.includes(item['component'])) throw new Error('Unknown component');
+      if (!(COMPONENTS as readonly unknown[]).includes(item['component'])) throw new Error('Unknown component');
       this.components.set(item['id'], item as SurfaceComponent);
     }
     this.check('root', 0);

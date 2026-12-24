@@ -146,23 +146,26 @@ export class AdminSurfacesComponent extends SurfaceHost {
         if (failure?.status === 401) return this.logout('인증이 만료되었습니다. 다시 로그인하세요.');
         if (!failure?.status || failure.status === 408 || failure.status >= 500) return this.warning.set(UNCERTAIN);
         this.unconfirmedKey = null;
-        if (failure.error?.messages) this.apply(failure.error, false);
+        if (failure.error?.messages) this.apply(failure.error);
         else this.warning.set('요청을 처리하지 못했습니다. 입력 내용을 확인하세요.');
       }
     });
   }
 
-  private apply(answer: Answer, focus = true): void {
-    try {
-      const next = applyMessages(this.surface(), answer.messages);
-      if (next !== this.surface() && next) this.section.set(this.pages.find(page => next.id === `magpie_${page.surface}`)?.surface ?? this.section());
-      this.surface.set(next);
-    } catch {
+  private apply(answer: Answer): void {
+    let next: Surface | null;
+    try { next = applyMessages(this.surface(), answer.messages); }
+    catch {
       this.surface.set(null);
       this.warning.set('서버가 보낸 화면을 표시할 수 없습니다. 기존 관리 화면을 사용하세요.');
       return;
     }
-    if (focus) this.focusTitle();
+    // A rejected action only changes data of the surface that is already shown.
+    if (next === this.surface()) return;
+    const page = this.pages.find(item => next?.id === `magpie_${item.surface}`);
+    if (page) this.section.set(page.surface);
+    this.surface.set(next);
+    this.focusTitle();
   }
 
   private focusTitle(): void {

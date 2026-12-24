@@ -13,11 +13,12 @@ from sqlalchemy.orm import Session
 
 from app import a2ui
 from app.models import AuditLog, ClientKey, ModelPrice, ProviderConnection, UsageRecord
-from test_api import admin, context
+from test_api import admin, configure, context
 from test_trusted_proxy import signing
 
 ROOT = Path(__file__).resolve().parents[2]
 CATALOG = json.loads((ROOT / 'docs/a2ui-catalog.json').read_text())
+OFFICIAL_CATALOG = Catalog.from_json(CATALOG)
 FIXTURE = ROOT / 'frontend/tests/a2ui-surfaces.json'
 # Would be markup, a binding, an expression or a second line in a careless renderer.
 HOSTILE = '<img src=x onerror=alert(1)> **b** [x](javascript:1) ${/form/name} {"@path":"/form"}'
@@ -27,7 +28,7 @@ NOW = '2026-01-02T03:04:05Z'
 def render(messages):
     """Apply messages with the official A2UI processor, which rejects any schema error."""
     errors = []
-    processor = MessageProcessor([Catalog.from_json(CATALOG)], options=MessageProcessorOptions(
+    processor = MessageProcessor([OFFICIAL_CATALOG], options=MessageProcessorOptions(
         validation_config=STRICT_VALIDATION, error_handler=errors.append))
     processor.process_messages(messages)
     assert errors == []
@@ -65,10 +66,10 @@ def lines(surface, index=0, key='rows'):
     return [item['text'] for item in surface['dataModel'][key][index]['lines']]
 
 
-def seed(client, name='Test provider', alias='chat'):
+def seed(client, name='Test provider'):
     """One provider with a generated key and one generation model."""
     provider = client.post('/admin/providers', headers=admin(), json={'name': name, 'provider_type': 'openai', 'api_key': 'generated-provider-secret'}).json()['id']
-    model = client.post('/admin/models', headers=admin(), json={'alias': alias, 'upstream_model': 'vendor/chat', 'provider_id': provider, 'operations': ['generation']}).json()['id']
+    model = client.post('/admin/models', headers=admin(), json={'alias': 'chat', 'upstream_model': 'vendor/chat', 'provider_id': provider, 'operations': ['generation']}).json()['id']
     return provider, model
 
 
@@ -284,8 +285,7 @@ def test_usage_audit_and_cleanup(context):
 ])
 def test_unknown_malformed_and_unconfirmed_actions_change_nothing(context, body):
     client, db = context
-    _, model = seed(client)
-    client.post('/admin/api-keys', headers=admin(), json={'name': 'app', 'model_ids': [model]})
+    configure(client, ['generation'])
     assert client.post('/admin/a2ui/actions', headers=admin(), json=body).status_code == 422
     with Session(db) as session:
         assert session.get(ClientKey, 1).active and session.get(ProviderConnection, 1).active
@@ -306,7 +306,7 @@ def test_rejected_input_is_explained_in_the_surface_without_echoing_it(context):
     assert ['body', 'action', 'context', 'currency'] in [item['loc'] for item in body['detail']]
     assert body['messages'] == [{'version': '1.0', 'updateDataModel': {'surfaceId': 'magpie_prices', 'path': '/errors', 'value': [
         {'text': '가격을 등록하지 못했습니다. 모델 용도와 입력한 가격을 확인하세요. 확인할 항목: 통화, 입력 100만 토큰당 가격'}]}}]
-    processor = MessageProcessor([Catalog.from_json(CATALOG)], options=MessageProcessorOptions(validation_config=STRICT_VALIDATION))
+    processor = MessageProcessor([OFFICIAL_CATALOG], options=MessageProcessorOptions(validation_config=STRICT_VALIDATION))
     processor.process_messages([{'version': '1.0', 'createSurface': form}, *body['messages']])
     missing = send(client, 'model_set_active', model_id=999, active=False, confirm=True)
     assert missing.status_code == 404 and missing.json()['messages'][0]['updateDataModel']['surfaceId'] == 'magpie_confirm'
@@ -335,8 +335,7 @@ def test_local_times_follow_the_named_zone(context):
 def test_authorization_matches_the_other_admin_endpoints(context, signing):
     client, db = context
     issue, _ = signing
-    _, model = seed(client)
-    key = client.post('/admin/api-keys', headers=admin(), json={'name': 'app', 'model_ids': [model]}).json()['key']
+    key = configure(client, ['generation'])[2]['key']
     revoke = json.dumps(event('key_revoke', key_id=1, confirm=True)).encode()
     for headers in ({}, {'Authorization': f'Bearer {key}'}, {'Authorization': 'Bearer mga_unknown'}):
         assert client.get('/admin/a2ui/surfaces/models', headers=headers).status_code == 401
