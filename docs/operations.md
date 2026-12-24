@@ -155,7 +155,7 @@ Venice AI의 고정 주소는 [공식 Chat Completions API](https://docs.venice.
 
 생성형 메시지의 콘텐츠는 텍스트와 Base64 데이터 URL 이미지(PNG·JPEG·WebP·GIF)만 허용합니다. LiteLLM의 일부 공급자 어댑터가 이미지나 파일 URL을 게이트웨이 서버에서 직접 가져올 수 있으므로, 원격 미디어 URL과 파일·오디오 등 다른 콘텐츠 유형은 거부합니다. 일반 텍스트 안의 URL은 그대로 사용할 수 있습니다. 함수 호출 메시지와 도구 정의는 전달할 수 있으나 Magpie가 도구를 실행하지는 않습니다. 이미지 포맷의 완전성과 공급자별 지원 여부는 공급자에서 검증하며, 게이트웨이 요청 전체 크기는 2 MiB로 제한됩니다.
 
-생성형 요청은 `max_tokens` 또는 `max_completion_tokens` 중 하나와 assistant 메시지의 `reasoning_content`를 전달할 수 있습니다. `temperature`와 `top_p`는 유한한 JSON 숫자만 허용하며 문자열·불리언·NaN·무한대는 공급자 호출 전에 거부합니다. 파라미터와 추론 이력의 실제 지원은 모델과 공급자마다 다르며 등록만으로 검증되지는 않습니다. 예를 들어 [MiniMax의 OpenAI 호환 API 안내](https://platform.minimax.io/docs/api-reference/text-openai-api)는 함수 호출 대화에서 추론 이력을 유지하도록 설명합니다.
+생성형 요청은 `max_tokens` 또는 `max_completion_tokens` 중 하나와 assistant 메시지의 `reasoning_content`를 전달할 수 있습니다. `temperature`와 `top_p`는 유한한 JSON 숫자만 허용하며 문자열·불리언·NaN·무한대는 공급자 호출 전에 거부합니다. `stop`, `response_format`, `seed`, `n`, `user`, `presence_penalty`, `frequency_penalty`, `logprobs`, `top_logprobs`, `logit_bias`, `parallel_tool_calls`도 전달할 수 있으며 허용 값은 [API 예시](api-examples.md#선택-옵션)에 있습니다. LiteLLM 어댑터가 공급자에서 지원하지 않는다고 판단한 옵션은 조용히 버리지 않고 400으로 거부합니다. 파라미터와 추론 이력의 실제 지원은 모델과 공급자마다 다르며 등록만으로 검증되지는 않습니다. 예를 들어 [MiniMax의 OpenAI 호환 API 안내](https://platform.minimax.io/docs/api-reference/text-openai-api)는 함수 호출 대화에서 추론 이력을 유지하도록 설명합니다.
 
 ## 예산 기능 제거와 기존 데이터
 

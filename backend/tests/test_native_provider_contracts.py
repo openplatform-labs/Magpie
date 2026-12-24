@@ -351,3 +351,39 @@ def test_litellm_uses_offline_tokenizer_without_download(monkeypatch):
         assert utils.select_tokenizer(model)['type'] == 'openai_tokenizer'
     assert calls == []
 
+
+@pytest.mark.parametrize(('option', 'status'), [({'stop':['END']}, 200), ({'n':2}, 400), ({'seed':1}, 400)])
+def test_options_unknown_to_the_provider_are_refused_instead_of_dropped(monkeypatch, option, status):
+    monkeypatch.setenv('MAGPIE_ADMIN_TOKEN', 'a' * 40)
+    monkeypatch.setenv('MAGPIE_ENCRYPTION_KEY', Fernet.generate_key().decode())
+    engine = create_engine('sqlite://', connect_args={'check_same_thread':False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        session.add(CatalogLock(id=1)); session.commit()
+    def get_db():
+        with Session(engine) as session: yield session
+    app.dependency_overrides[db_session] = get_db
+    sent = []
+    class FakeHTTP:
+        async def post(self, url, **kwargs):
+            sent.append(kwargs.get('json') or json.loads(kwargs['data']))
+            return httpx.Response(200, request=httpx.Request('POST', url), json={'id':'msg', 'type':'message', 'role':'assistant',
+                'model':'claude-sonnet-4-5', 'content':[{'type':'text','text':'ok'}], 'stop_reason':'end_turn', 'usage':{'input_tokens':1,'output_tokens':1}})
+    for module in ('litellm.llms.custom_httpx.llm_http_handler', 'litellm.llms.anthropic.chat.handler'):
+        monkeypatch.setattr(importlib.import_module(module), 'get_async_httpx_client', lambda **kwargs: FakeHTTP())
+    try:
+        with TestClient(app) as client:
+            admin = {'Authorization':'Bearer ' + 'a'*40}
+            provider = client.post('/admin/providers', headers=admin, json={'name':'a','provider_type':'anthropic','api_key':'mock-secret'}).json()
+            model = client.post('/admin/models', headers=admin, json={'alias':'native','provider_id':provider['id'],'upstream_model':'claude-sonnet-4-5','operations':['generation']}).json()
+            key = client.post('/admin/api-keys', headers=admin, json={'name':'test','model_ids':[model['id']]}).json()['key']
+            response = client.post('/v1/chat/completions', headers={'Authorization':'Bearer '+key},
+                json={'model':'native','messages':[{'role':'user','content':'hello'}],'max_tokens':8, **option})
+            assert response.status_code == status, response.text
+            if status == 200:
+                assert sent[0]['stop_sequences'] == ['END']
+            else:
+                assert not sent and response.json()['error']['message'] == 'The provider of this model does not support a requested option'
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()

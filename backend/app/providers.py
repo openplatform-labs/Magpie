@@ -286,6 +286,9 @@ async def completion(config: dict, data: dict):
             except (TypeError, ValueError):
                 pass  # Missing or changed LiteLLM internals fall back to conservative accounting.
         config['logger_fn'] = capture_usage
+    if adapter == 'openai' and 'user' in data:
+        # LiteLLM silently drops this option for model names it does not know.
+        config['allowed_openai_params'] = ['user']
     result = await litellm.acompletion(**config, **data)
     if reported_error:
         raise ProviderStatusError(502)

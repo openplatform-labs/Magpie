@@ -5,6 +5,7 @@ import hmac
 import logging
 import math
 import os
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -60,12 +61,33 @@ async def audit_admin_failure(request: Request, status: int):
     await db_work(record)
 
 
+def client_error_details(exc) -> dict:
+    """Name the rejected parameter, never its value: values can contain secrets."""
+    error = next(iter(exc.errors()), {})
+    location = error.get('loc') or ()
+    name = location[1] if len(location) > 1 and location[0] == 'body' else None
+    name = name if isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9_]{1,64}', name) else None
+    kind, message = error.get('type'), 'Invalid request'
+    if kind == 'json_invalid':
+        message = 'Request body is not valid JSON'
+    elif kind == 'value_error':
+        # Raised by the request models in this module with fixed messages.
+        message += ': ' + error['msg'].removeprefix('Value error, ')
+    elif name and kind == 'extra_forbidden':
+        message = f"Unsupported parameter: '{name}'"
+    elif name and kind == 'missing':
+        message = f"Missing required parameter: '{name}'"
+    elif name:
+        message = f"Invalid value for parameter: '{name}'"
+    return {"message": message, "type": "invalid_request_error", "param": name, "code": "invalid_request"}
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_error(request, exc):
     # Validation errors can contain plaintext secrets in their input fields.
     await audit_admin_failure(request, 422)
     if request.url.path.startswith("/v1/"):
-        return JSONResponse(status_code=400, content={"error": {"message": "Invalid request", "type": "invalid_request_error", "code": "invalid_request"}})
+        return JSONResponse(status_code=400, content={"error": client_error_details(exc)})
     return JSONResponse(status_code=422, content={"detail": [{"loc": e["loc"], "msg": e["msg"], "type": e["type"]} for e in exc.errors()]})
 
 
@@ -350,6 +372,21 @@ class ActiveIn(StrictModel):
     active: bool
 
 
+def validate_response_format(value: dict[str, Any] | None) -> None:
+    if value is None:
+        return
+    if value in ({'type': 'text'}, {'type': 'json_object'}):
+        return
+    schema = value.get('json_schema')
+    if (set(value) != {'type', 'json_schema'} or value['type'] != 'json_schema' or not isinstance(schema, dict)
+            or set(schema) - {'name', 'description', 'schema', 'strict'}
+            or not isinstance(schema.get('name'), str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', schema['name'])
+            or not isinstance(schema.get('schema'), dict)
+            or not isinstance(schema.get('description', ''), str)
+            or not isinstance(schema.get('strict'), (bool, type(None)))):
+        raise ValueError('unsupported response_format')
+
+
 class ChatIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     model: str = Field(min_length=1, max_length=100)
@@ -363,13 +400,26 @@ class ChatIn(BaseModel):
     tool_choice: str | dict[str, Any] | None = None
     reasoning_effort: str | None = None
     stream_options: dict[str, Any] | None = None
+    stop: Annotated[str, Field(min_length=1, max_length=1000)] | Annotated[
+        list[Annotated[str, Field(min_length=1, max_length=1000)]], Field(min_length=1, max_length=4)] | None = None
+    response_format: dict[str, Any] | None = None
+    seed: int | None = Field(default=None, strict=True, ge=-2**63, lt=2**63)
+    n: int | None = Field(default=None, strict=True, ge=1, le=128)
+    user: str | None = Field(default=None, min_length=1, max_length=512)
+    presence_penalty: float | None = Field(default=None, strict=True, ge=-2, le=2, allow_inf_nan=False)
+    frequency_penalty: float | None = Field(default=None, strict=True, ge=-2, le=2, allow_inf_nan=False)
+    logprobs: bool | None = Field(default=None, strict=True)
+    top_logprobs: int | None = Field(default=None, strict=True, ge=0, le=20)
+    logit_bias: dict[Annotated[str, Field(pattern=r'^[0-9]{1,10}$')], Annotated[
+        float, Field(strict=True, ge=-100, le=100, allow_inf_nan=False)]] | None = Field(default=None, max_length=1024)
+    parallel_tool_calls: bool | None = Field(default=None, strict=True)
 
     @model_validator(mode='after')
     def validate_messages(self):
         # Python's JSON decoder accepts NaN and Infinity even though JSON
         # does not. Flexible function schemas and stream options must not
         # carry those values through to a provider.
-        pending = [self.messages, self.tools, self.tool_choice, self.stream_options]
+        pending = [self.messages, self.tools, self.tool_choice, self.stream_options, self.response_format]
         while pending:
             value = pending.pop()
             if isinstance(value, float) and not math.isfinite(value):
@@ -383,6 +433,9 @@ class ChatIn(BaseModel):
         allowed_message_keys = {'role', 'content', 'name', 'tool_call_id', 'tool_calls', 'function_call', 'refusal', 'reasoning_content'}
         if self.max_tokens is not None and self.max_completion_tokens is not None:
             raise ValueError('use either max_tokens or max_completion_tokens')
+        validate_response_format(self.response_format)
+        if self.top_logprobs is not None and not self.logprobs:
+            raise ValueError('top_logprobs requires logprobs')
         # Function definitions are descriptions passed to the model. Provider
         # built-in tools (including remote MCP) can perform actions directly.
         for tool in self.tools or []:
@@ -1602,6 +1655,8 @@ async def invoke(body, operation, db, key, fn, decision_images_enabled=False):
         await observability.finish(bind, request_id, started, "error")
         if isinstance(exc, (TimeoutError, providers.litellm.Timeout)) or upstream_status in (408, 504):
             status, message = 504, "Provider request timed out"
+        elif isinstance(exc, providers.litellm.UnsupportedParamsError):
+            status, message = 400, "The provider of this model does not support a requested option"
         elif upstream_status in (400, 429, 503):
             status, message = upstream_status, "Provider rejected the request" if upstream_status == 400 else "Provider is unavailable"
         else:

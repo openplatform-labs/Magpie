@@ -718,6 +718,76 @@ def test_chat_passes_reasoning_history_and_modern_token_limit(context, monkeypat
     assert client.post('/v1/chat/completions', headers=auth, json={**body, 'max_tokens':128}).status_code == 400
     assert len(calls) == 1
 
+CHAT_OPTIONS = {
+    'stop':['END', '\n\n'], 'seed':42, 'n':2, 'user':'customer-7', 'presence_penalty':0.5, 'frequency_penalty':-1,
+    'logprobs':True, 'top_logprobs':3, 'logit_bias':{'50256':-100}, 'parallel_tool_calls':False,
+    'response_format':{'type':'json_schema','json_schema':{'name':'answer','strict':True,
+                       'schema':{'type':'object','properties':{'value':{'enum':['a', None]}}}}},
+}
+
+
+def test_chat_options_reach_an_openai_compatible_provider(context, monkeypatch):
+    import json
+    import httpx2
+    from openai import AsyncOpenAI
+    client, _ = context
+    _, _, key = configure(client, ['generation'])
+    sent = []
+    def handler(request):
+        sent.append(json.loads(request.content))
+        choices = [{'index':index,'message':{'role':'assistant','content':f'answer {index}'},'finish_reason':'stop'} for index in range(2)]
+        return httpx2.Response(200, json={'id':'mock','object':'chat.completion','created':1,'model':'mock','choices':choices})
+    original = providers.completion
+    async def mock_transport(config, data):
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http:
+            config['client'] = AsyncOpenAI(api_key='fake', base_url='https://api.exaone.ai/v1', http_client=http, max_retries=0)
+            return await original(config, data)
+    monkeypatch.setattr(providers, 'completion', mock_transport)
+    body = {'model':'exaone-chat', 'messages':[{'role':'user','content':'x'}], **CHAT_OPTIONS,
+            'tools':[{'type':'function','function':{'name':'lookup'}}]}
+    response = client.post('/v1/chat/completions', headers={'Authorization':'Bearer '+key['key']}, json=body)
+    assert response.status_code == 200, response.text
+    assert {name:sent[0].get(name) for name in CHAT_OPTIONS} == CHAT_OPTIONS
+    assert [choice['message']['content'] for choice in response.json()['choices']] == ['answer 0', 'answer 1']
+
+
+@pytest.mark.parametrize(('option', 'name'), [
+    ({'stop':[]}, 'stop'), ({'stop':['a','b','c','d','e']}, 'stop'), ({'stop':''}, 'stop'), ({'n':0}, 'n'), ({'n':129}, 'n'), ({'n':True}, 'n'),
+    ({'seed':'1'}, 'seed'), ({'user':7}, 'user'), ({'presence_penalty':3}, 'presence_penalty'), ({'frequency_penalty':'1'}, 'frequency_penalty'),
+    ({'logprobs':'yes'}, 'logprobs'), ({'logprobs':True,'top_logprobs':21}, 'top_logprobs'), ({'top_logprobs':2}, None),
+    ({'logit_bias':{'word':1}}, 'logit_bias'), ({'logit_bias':{'5':101}}, 'logit_bias'), ({'parallel_tool_calls':1}, 'parallel_tool_calls'),
+    ({'response_format':'json'}, 'response_format'), ({'response_format':{}}, None), ({'response_format':{'type':'xml'}}, None),
+    ({'response_format':{'type':'json_object','extra':1}}, None), ({'response_format':{'type':'json_schema'}}, None),
+    ({'response_format':{'type':'json_schema','json_schema':{'name':'bad name','schema':{}}}}, None),
+    ({'secret_option':'sk-private-value'}, 'secret_option'),
+])
+def test_invalid_chat_options_are_named_without_echoing_values(context, monkeypatch, option, name):
+    client, _ = context
+    _, _, key = configure(client, ['generation'])
+    calls = []
+    async def fake(config, data): calls.append(data)
+    monkeypatch.setattr(providers, 'completion', fake)
+    response = client.post('/v1/chat/completions', headers={'Authorization':'Bearer '+key['key']},
+                           json={'model':'exaone-chat','messages':[{'role':'user','content':'private text'}], **option})
+    error = response.json()['error']
+    assert response.status_code == 400 and not calls
+    assert error['type'] == 'invalid_request_error' and error['code'] == 'invalid_request' and error['param'] == name
+    assert (f"'{name}'" in error['message']) if name else error['message'].startswith('Invalid request: ')
+    assert 'private' not in response.text
+
+
+def test_client_errors_name_missing_parameters_and_invalid_json(context):
+    client, _ = context
+    _, _, key = configure(client, ['generation'])
+    auth = {'Authorization':'Bearer '+key['key'], 'Content-Type':'application/json'}
+    missing = client.post('/v1/chat/completions', headers=auth, content='{"model":"exaone-chat"}').json()['error']
+    assert missing['param'] == 'messages' and missing['message'] == "Missing required parameter: 'messages'"
+    broken = client.post('/v1/chat/completions', headers=auth, content='{"model":"private').json()['error']
+    assert broken['param'] is None and broken['message'] == 'Request body is not valid JSON'
+    unsafe = client.post('/v1/chat/completions', headers=auth, content='{"<script>":1,"model":"m","messages":[{"role":"user","content":"x"}]}')
+    assert unsafe.json()['error']['message'] == 'Invalid request' and 'script' not in unsafe.text
+
+
 def test_auth_and_operation_scoping(context):
     client, _ = context
     _, _, key = configure(client, ['embedding'])

@@ -38,6 +38,24 @@ curl --fail-with-body "$MAGPIE_URL/v1/chat/completions" \
 
 스트리밍을 사용하려면 요청에 `"stream": true`를 추가하고 `curl`에 `-N` 옵션을 사용합니다. 스트리밍은 모델과 공급자별 지원 조건을 따릅니다.
 
+### 선택 옵션
+
+`temperature`, `top_p`, `max_tokens` 또는 `max_completion_tokens`, `tools`, `tool_choice`, `reasoning_effort`, `stream_options` 외에 다음 OpenAI 옵션을 보낼 수 있습니다.
+
+| 옵션 | 허용 값 |
+| --- | --- |
+| `stop` | 문자열 또는 문자열 1~4개 |
+| `response_format` | `{"type":"text"}`, `{"type":"json_object"}`, `{"type":"json_schema","json_schema":{"name":…,"schema":{…}}}` |
+| `n`, `seed`, `user` | 1~128, 64비트 정수, 1~512자 |
+| `presence_penalty`, `frequency_penalty`, `logit_bias` | -2~2, -2~2, 토큰 ID별 -100~100 |
+| `logprobs`, `top_logprobs`, `parallel_tool_calls` | 참·거짓, 0~20(`logprobs` 필요), 참·거짓 |
+
+공급자 어댑터가 지원하지 않는 옵션은 공급자를 호출하지 않고 400으로 거부합니다. 예외로 최종 사용자 구분용 `user`는 해당 기능이 없는 공급자에는 전달되지 않을 수 있습니다. 허용되지 않은 필드는 이름을 알려 줍니다.
+
+```json
+{"error": {"message": "Unsupported parameter: 'top_k'", "type": "invalid_request_error", "param": "top_k", "code": "invalid_request"}}
+```
+
 ## 임베딩
 
 ```bash
