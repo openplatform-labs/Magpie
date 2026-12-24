@@ -70,7 +70,7 @@ Cerebras, Novita, Synthetic과 SambaNova는 각 공급자의 모델 목록 API�
 
 - 백엔드: `cd backend && uv sync && uv run python -m pytest -q` (모의 공급자, Python 소켓의 IP 연결과 DNS 조회 차단)
 - PostgreSQL 통합 검증: `docker compose exec -T backend python - < backend/tests/postgres_smoke.py` (임시 DB 생성·정리 권한 필요)
-- 프런트엔드: `cd frontend && npm ci && npm run build` (Node 26 등 Angular 22 지원 버전 필요)
+- 프런트엔드: `cd frontend && npm ci && npm run build` (Node 26 등 Angular 22 지원 버전 필요). 개발 서버 `npm start`는 이 컴퓨터(`localhost:4200`)에서만 접속할 수 있습니다.
 - API 문서: 로컬 백엔드 `/docs`
 
 자세한 설계 및 구현 단계는 [통합 설계](docs/architecture.md), 단계별 근거와 남은 검증은 [검증 상태](docs/verification-status.md), 백업·복구는 [운영 문서](docs/operations.md)를 참조하세요.
